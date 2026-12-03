@@ -2597,27 +2597,15 @@ fn is_validation_error_message(message: &str) -> bool {
 }
 
 fn next_stock_piece_id(project: &Project) -> PieceId {
-    PieceId(
-        project
-            .stock_pieces
-            .iter()
-            .map(|piece| piece.id.0)
-            .max()
-            .unwrap_or(0)
-            + 1,
-    )
+    next_piece_id(project.stock_pieces.iter().map(|piece| piece.id))
 }
 
 fn next_cut_piece_id(project: &Project) -> PieceId {
-    PieceId(
-        project
-            .cut_pieces
-            .iter()
-            .map(|piece| piece.id.0)
-            .max()
-            .unwrap_or(0)
-            + 1,
-    )
+    next_piece_id(project.cut_pieces.iter().map(|piece| piece.id))
+}
+
+fn next_piece_id(ids: impl Iterator<Item = PieceId>) -> PieceId {
+    PieceId(ids.map(|id| id.0).max().unwrap_or(0) + 1)
 }
 
 fn dimension_drag_value(value: &mut u32, unit: Unit) -> egui::DragValue<'_> {

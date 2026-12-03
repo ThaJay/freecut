@@ -6,8 +6,8 @@
 use crate::{
     domain::{effective_cut_pattern, LayoutKind, PatternDirection, PieceId, Project},
     render::{
-        Cut as GuideCut, CutOrientation, LeafKind as GuideLeafKind, PlacedPiece, Rect,
-        SliceNode as GuideSliceNode, Solution, SolutionSheet,
+        rects_intersect, subtract_rect, Cut as GuideCut, CutOrientation, LeafKind as GuideLeafKind,
+        PlacedPiece, Rect, SliceNode as GuideSliceNode, Solution, SolutionSheet,
     },
 };
 
@@ -2033,13 +2033,6 @@ impl NestedSheet {
     }
 }
 
-fn rects_intersect(left: Rect, right: Rect) -> bool {
-    left.x < right.x + right.width
-        && left.x + left.width > right.x
-        && left.y < right.y + right.length
-        && left.y + left.length > right.y
-}
-
 fn rect_contains(outer: Rect, inner: Rect) -> bool {
     u64::from(outer.x) <= u64::from(inner.x)
         && u64::from(outer.y) <= u64::from(inner.y)
@@ -2119,61 +2112,6 @@ fn make_free_rects_disjoint(mut free_rects: Vec<Rect>) -> Vec<Rect> {
 
     prune_free_rects(&mut accepted);
     accepted
-}
-
-fn subtract_rect(free_rect: Rect, occupied: Rect) -> Vec<Rect> {
-    if !rects_intersect(free_rect, occupied) {
-        return vec![free_rect];
-    }
-
-    let free_right = free_rect.x + free_rect.width;
-    let free_bottom = free_rect.y + free_rect.length;
-    let occupied_right = occupied.x + occupied.width;
-    let occupied_bottom = occupied.y + occupied.length;
-    let intersection_left = free_rect.x.max(occupied.x);
-    let intersection_top = free_rect.y.max(occupied.y);
-    let intersection_right = free_right.min(occupied_right);
-    let intersection_bottom = free_bottom.min(occupied_bottom);
-
-    let mut remaining = Vec::new();
-
-    if intersection_top > free_rect.y {
-        remaining.push(Rect {
-            x: free_rect.x,
-            y: free_rect.y,
-            width: free_rect.width,
-            length: intersection_top - free_rect.y,
-        });
-    }
-
-    if intersection_bottom < free_bottom {
-        remaining.push(Rect {
-            x: free_rect.x,
-            y: intersection_bottom,
-            width: free_rect.width,
-            length: free_bottom - intersection_bottom,
-        });
-    }
-
-    if intersection_left > free_rect.x {
-        remaining.push(Rect {
-            x: free_rect.x,
-            y: intersection_top,
-            width: intersection_left - free_rect.x,
-            length: intersection_bottom - intersection_top,
-        });
-    }
-
-    if intersection_right < free_right {
-        remaining.push(Rect {
-            x: intersection_right,
-            y: intersection_top,
-            width: free_right - intersection_right,
-            length: intersection_bottom - intersection_top,
-        });
-    }
-
-    remaining
 }
 
 fn expand_rect_for_kerf(rect: Rect, stock_width: u32, stock_length: u32, kerf_width: u32) -> Rect {

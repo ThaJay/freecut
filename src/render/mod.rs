@@ -98,37 +98,32 @@ pub fn piece_graphic_labels(
     display_label: &str,
     part_name: Option<&str>,
 ) -> Vec<PieceGraphicLabel> {
-    let width = f64::from(piece.rect.width);
     let height = f64::from(piece.rect.length);
-    let target_font_size = f64::from(sheet.width.min(sheet.length)) * SHEET_GRAPHIC_FONT_SIZE_RATIO;
-    if width <= 0.0 || height <= 0.0 || target_font_size <= 0.0 {
-        return Vec::new();
-    }
-
-    let inset_x = width * 0.02;
-    let inset_y = height * 0.02;
-    let available_width = width - inset_x * 2.0;
-    let available_height = height - inset_y * 2.0;
     let cut_id = format!("Cut #{display_label}");
-    let id_font_size = target_font_size
-        .min(available_height * 0.75)
-        .min(available_width / estimated_text_width(&cut_id, 1.0));
-    let id_height = id_font_size * 1.25;
+    let Some(metrics) = graphic_label_metrics(sheet, piece.rect, &cut_id) else {
+        return Vec::new();
+    };
+    let id_height = metrics.font_size * 1.25;
     let mut labels = vec![PieceGraphicLabel {
         text: cut_id,
-        x: inset_x,
-        top: inset_y,
-        font_size: id_font_size,
+        x: metrics.inset_x,
+        top: metrics.inset_y,
+        font_size: metrics.font_size,
     }];
 
     let Some(part_name) = part_name.filter(|name| !name.trim().is_empty()) else {
         return labels;
     };
 
-    let name_top = inset_y + id_height + id_font_size * 0.25;
-    let name_height = (height - inset_y - name_top).max(0.0);
-    let name_font_size = id_font_size;
-    let lines = wrap_graphic_label(part_name, available_width, name_height, name_font_size);
+    let name_top = metrics.inset_y + id_height + metrics.font_size * 0.25;
+    let name_height = (height - metrics.inset_y - name_top).max(0.0);
+    let name_font_size = metrics.font_size;
+    let lines = wrap_graphic_label(
+        part_name,
+        metrics.available_width,
+        name_height,
+        name_font_size,
+    );
     let line_height = name_font_size * 1.25;
     let mut line_span = 0.0;
     for _ in lines.iter().skip(1) {
@@ -139,7 +134,7 @@ pub fn piece_graphic_labels(
     for text in lines {
         labels.push(PieceGraphicLabel {
             text,
-            x: inset_x,
+            x: metrics.inset_x,
             top,
             font_size: name_font_size,
         });
@@ -156,7 +151,6 @@ pub fn leftover_table_label(number: usize) -> String {
 
 #[must_use]
 pub fn leftover_graphic_labels(sheet: &SolutionSheet) -> Vec<LeftoverGraphicLabel> {
-    let target_font_size = f64::from(sheet.width.min(sheet.length)) * SHEET_GRAPHIC_FONT_SIZE_RATIO;
     sheet
         .waste
         .iter()
@@ -165,9 +159,7 @@ pub fn leftover_graphic_labels(sheet: &SolutionSheet) -> Vec<LeftoverGraphicLabe
         .map(|(index, rect)| {
             let number = index + 1;
             let text = number.to_string();
-            let width = f64::from(rect.width);
-            let height = f64::from(rect.length);
-            if width <= 0.0 || height <= 0.0 || target_font_size <= 0.0 {
+            let Some(metrics) = graphic_label_metrics(sheet, rect, &text) else {
                 return LeftoverGraphicLabel {
                     rect,
                     number,
@@ -176,26 +168,52 @@ pub fn leftover_graphic_labels(sheet: &SolutionSheet) -> Vec<LeftoverGraphicLabe
                     top: 0.0,
                     font_size: 0.0,
                 };
-            }
-
-            let inset_x = width * 0.02;
-            let inset_y = height * 0.02;
-            let available_width = width - inset_x * 2.0;
-            let available_height = height - inset_y * 2.0;
-            let font_size = target_font_size
-                .min(available_height * 0.75)
-                .min(available_width / estimated_text_width(&text, 1.0));
+            };
 
             LeftoverGraphicLabel {
                 rect,
                 number,
                 text,
-                x: inset_x,
-                top: inset_y,
-                font_size,
+                x: metrics.inset_x,
+                top: metrics.inset_y,
+                font_size: metrics.font_size,
             }
         })
         .collect()
+}
+
+struct GraphicLabelMetrics {
+    inset_x: f64,
+    inset_y: f64,
+    available_width: f64,
+    font_size: f64,
+}
+
+fn graphic_label_metrics(
+    sheet: &SolutionSheet,
+    rect: Rect,
+    text: &str,
+) -> Option<GraphicLabelMetrics> {
+    let width = f64::from(rect.width);
+    let height = f64::from(rect.length);
+    let target_font_size = f64::from(sheet.width.min(sheet.length)) * SHEET_GRAPHIC_FONT_SIZE_RATIO;
+    if width <= 0.0 || height <= 0.0 || target_font_size <= 0.0 {
+        return None;
+    }
+
+    let inset_x = width * 0.02;
+    let inset_y = height * 0.02;
+    let available_width = width - inset_x * 2.0;
+    let available_height = height - inset_y * 2.0;
+
+    Some(GraphicLabelMetrics {
+        inset_x,
+        inset_y,
+        available_width,
+        font_size: target_font_size
+            .min(available_height * 0.75)
+            .min(available_width / estimated_text_width(text, 1.0)),
+    })
 }
 
 #[expect(
@@ -516,7 +534,7 @@ fn sheet_uncovered_rects(sheet: &SolutionSheet) -> Vec<Rect> {
     remaining
 }
 
-fn subtract_rect(rect: Rect, occupied: Rect) -> Vec<Rect> {
+pub(crate) fn subtract_rect(rect: Rect, occupied: Rect) -> Vec<Rect> {
     if !rects_intersect(rect, occupied) {
         return vec![rect];
     }
@@ -571,7 +589,7 @@ fn subtract_rect(rect: Rect, occupied: Rect) -> Vec<Rect> {
     remaining
 }
 
-fn rects_intersect(left: Rect, right: Rect) -> bool {
+pub(crate) fn rects_intersect(left: Rect, right: Rect) -> bool {
     left.x < right.x + right.width
         && left.x + left.width > right.x
         && left.y < right.y + right.length

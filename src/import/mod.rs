@@ -311,7 +311,7 @@ fn parse_positive_length(value: &str, field: &str, unit: Unit) -> Result<u32, St
 }
 
 fn parse_piece_type(value: &str) -> Result<CsvPieceType, String> {
-    match normalize_value(value).as_str() {
+    match normalize_csv_token(value).as_str() {
         "" | "cut" | "cutpiece" | "cut_piece" => Ok(CsvPieceType::Cut),
         "stock" | "stockpiece" | "stock_piece" => Ok(CsvPieceType::Stock),
         _ => Err(format!("unbekannter piece_type `{}`", value.trim())),
@@ -319,7 +319,7 @@ fn parse_piece_type(value: &str) -> Result<CsvPieceType, String> {
 }
 
 fn parse_pattern(value: &str) -> Result<PatternDirection, String> {
-    match normalize_value(value).as_str() {
+    match normalize_csv_token(value).as_str() {
         "" | "none" | "no" | "n" => Ok(PatternDirection::None),
         "width" | "parallelwidth" | "parallel_width" | "parallel_to_width" | "paralleltowidth" => {
             Ok(PatternDirection::ParallelToWidth)
@@ -331,7 +331,7 @@ fn parse_pattern(value: &str) -> Result<PatternDirection, String> {
 }
 
 fn parse_rotation(value: &str) -> Result<bool, String> {
-    match normalize_value(value).as_str() {
+    match normalize_csv_token(value).as_str() {
         "" | "true" | "yes" | "y" | "1" => Ok(true),
         "false" | "no" | "n" | "0" => Ok(false),
         _ => Err(format!("unbekannter rotation-Wert `{}`", value.trim())),
@@ -339,7 +339,7 @@ fn parse_rotation(value: &str) -> Result<bool, String> {
 }
 
 fn csv_column(name: &str) -> Option<CsvColumn> {
-    match normalize_header(name).as_str() {
+    match normalize_csv_token(name).as_str() {
         "label" | "name" => Some(CsvColumn::Label),
         "width" => Some(CsvColumn::Width),
         "length" => Some(CsvColumn::Length),
@@ -351,11 +351,7 @@ fn csv_column(name: &str) -> Option<CsvColumn> {
     }
 }
 
-fn normalize_header(value: &str) -> String {
-    value.trim().to_ascii_lowercase().replace([' ', '-'], "_")
-}
-
-fn normalize_value(value: &str) -> String {
+fn normalize_csv_token(value: &str) -> String {
     value.trim().to_ascii_lowercase().replace([' ', '-'], "_")
 }
 
