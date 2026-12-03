@@ -1256,7 +1256,7 @@ impl GuillotineSheet {
                 self.slicing_tree = None;
             }
         }
-        self.merge_free_rects_and_invalidate_slicing_tree();
+        self.merge_free_rects();
         self.placed_pieces.push(PlacedPiece {
             cut_id: cut.cut_id,
             instance: cut.instance,
@@ -1357,20 +1357,19 @@ impl GuillotineSheet {
         merged_at_least_once
     }
 
-    fn merge_free_rects_and_invalidate_slicing_tree(&mut self) {
-        if self.merge_free_rects() {
-            self.slicing_tree = None;
-        }
-    }
-
     fn into_solution_sheet(self) -> SolutionSheet {
+        let (waste, cutting_guide) = match self.slicing_tree.as_ref() {
+            Some(tree) => (tree.free_leaf_rects(), Some(GuideSliceNode::from(tree))),
+            None => (self.free_rects, None),
+        };
+
         SolutionSheet {
             stock_id: self.stock.stock_id,
             width: self.stock.width,
             length: self.stock.length,
             placed_pieces: self.placed_pieces,
-            waste: self.free_rects,
-            cutting_guide: self.slicing_tree.as_ref().map(GuideSliceNode::from),
+            waste,
+            cutting_guide,
         }
     }
 }
@@ -1444,7 +1443,6 @@ impl GuillotineSliceNode {
         }
     }
 
-    #[cfg(test)]
     fn free_leaf_rects(&self) -> Vec<Rect> {
         match self {
             Self::Cut { first, second, .. } => {
@@ -5663,30 +5661,6 @@ mod tests {
     }
 
     #[test]
-    fn guillotine_solution_sheet_omits_invalidated_cutting_guide() {
-        let mut sheet = guillotine_sheet_with_size(100, 100, 1);
-        sheet.free_rects = vec![
-            Rect {
-                x: 0,
-                y: 0,
-                width: 100,
-                length: 40,
-            },
-            Rect {
-                x: 0,
-                y: 41,
-                width: 100,
-                length: 59,
-            },
-        ];
-        sheet.merge_free_rects_and_invalidate_slicing_tree();
-
-        let solution_sheet = sheet.into_solution_sheet();
-
-        assert_eq!(solution_sheet.cutting_guide, None);
-    }
-
-    #[test]
     fn nested_solution_sheet_has_no_guillotine_cutting_guide() {
         let sheet = nested_sheet_with_free_rects(vec![Rect {
             x: 0,
@@ -5725,37 +5699,44 @@ mod tests {
     }
 
     #[test]
-    fn guillotine_free_rect_merge_invalidates_slicing_tree() {
+    fn guillotine_free_rect_merge_keeps_valid_cutting_guide() {
         let mut sheet = guillotine_sheet_with_size(100, 100, 1);
-        sheet.free_rects = vec![
-            Rect {
-                x: 0,
-                y: 0,
-                width: 100,
-                length: 40,
-            },
-            Rect {
-                x: 0,
-                y: 41,
-                width: 100,
-                length: 59,
-            },
-        ];
+        let first_cut = cut_instance_with_id(10, 57, 64);
+        let second_cut = cut_instance_with_id(11, 57, 14);
+        let heuristic = BaselineGuillotineBackend::default_heuristic();
 
+        assert!(sheet.try_insert(&first_cut, heuristic));
+        assert!(sheet.try_insert(&second_cut, heuristic));
+        assert_eq!(sheet.free_rects.len(), 2);
         assert!(sheet.slicing_tree.is_some());
 
-        sheet.merge_free_rects_and_invalidate_slicing_tree();
+        let solution_sheet = sheet.into_solution_sheet();
+        let guide = solution_sheet
+            .cutting_guide
+            .as_ref()
+            .expect("free-space merging alone should not discard a valid cut tree");
 
         assert_eq!(
-            sheet.free_rects,
-            vec![Rect {
-                x: 0,
-                y: 0,
-                width: 100,
-                length: 100,
-            }]
+            sorted_rects(render_waste_leaf_rects(guide)),
+            sorted_rects(solution_sheet.waste.clone())
         );
+        assert_eq!(
+            sorted_cut_piece_leaf_records(render_cut_piece_leaf_records(guide)),
+            placed_piece_records(&solution_sheet.placed_pieces)
+        );
+    }
+
+    #[test]
+    fn inserting_into_merged_free_rect_invalidates_slicing_tree() {
+        let mut sheet = guillotine_sheet_with_size(100, 100, 1);
+        let heuristic = BaselineGuillotineBackend::default_heuristic();
+
+        assert!(sheet.try_insert(&cut_instance_with_id(10, 57, 64), heuristic));
+        assert!(sheet.try_insert(&cut_instance_with_id(11, 57, 14), heuristic));
+        assert!(sheet.try_insert(&cut_instance_with_id(12, 40, 70), heuristic));
         assert_eq!(sheet.slicing_tree, None);
+
+        assert_eq!(sheet.into_solution_sheet().cutting_guide, None);
     }
 
     #[test]
