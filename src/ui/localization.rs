@@ -273,6 +273,13 @@ impl UiTexts {
         }
     }
 
+    pub(super) fn project_file_filter_label(self) -> &'static str {
+        match self.language {
+            UiLanguage::English => "Freecut project",
+            UiLanguage::German => "Freecut-Projekt",
+        }
+    }
+
     pub(super) fn path_label(self) -> &'static str {
         match self.language {
             UiLanguage::English => "Path",
@@ -386,6 +393,13 @@ impl UiTexts {
         match self.language {
             UiLanguage::English => "CSV import",
             UiLanguage::German => "CSV-Import",
+        }
+    }
+
+    pub(super) fn csv_files_filter_label(self) -> &'static str {
+        match self.language {
+            UiLanguage::English => "CSV files",
+            UiLanguage::German => "CSV-Dateien",
         }
     }
 
@@ -567,6 +581,10 @@ impl UiTexts {
         }
     }
 
+    pub(super) fn id_column_label() -> &'static str {
+        "ID"
+    }
+
     pub(super) fn rotation_label(self) -> &'static str {
         match self.language {
             UiLanguage::English => "Rotation",
@@ -670,6 +688,13 @@ impl UiTexts {
         }
     }
 
+    pub(super) fn pdf_files_filter_label(self) -> &'static str {
+        match self.language {
+            UiLanguage::English => "PDF files",
+            UiLanguage::German => "PDF-Dateien",
+        }
+    }
+
     pub(super) fn pdf_export_button(self) -> &'static str {
         match self.language {
             UiLanguage::English => "Export PDF",
@@ -735,6 +760,14 @@ impl UiTexts {
             UiLanguage::German => {
                 format!("PDF exportiert, aber konnte nicht geöffnet werden: {path}: {error}")
             }
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    pub(super) fn unsupported_pdf_open_message(self) -> &'static str {
+        match self.language {
+            UiLanguage::English => "opening PDFs is not supported on this platform",
+            UiLanguage::German => "Das Öffnen von PDFs wird auf dieser Plattform nicht unterstützt",
         }
     }
 
@@ -891,6 +924,15 @@ impl UiTexts {
             UiLanguage::English => "Position / dimensions",
             UiLanguage::German => "Position / Maße",
         }
+    }
+
+    pub(super) fn position_dimensions_value(
+        x: impl std::fmt::Display,
+        y: impl std::fmt::Display,
+        width: impl std::fmt::Display,
+        length: impl std::fmt::Display,
+    ) -> String {
+        format!("x {x}, y {y}, {width} x {length}")
     }
 
     pub(super) fn placed_heading(self) -> &'static str {

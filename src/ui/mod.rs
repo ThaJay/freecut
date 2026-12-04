@@ -366,7 +366,7 @@ impl FreecutApp {
             .striped(true)
             .num_columns(7)
             .show(ui, |ui| {
-                ui.strong("ID");
+                ui.strong(UiTexts::id_column_label());
                 ui.strong(texts.width_label());
                 ui.strong(texts.length_label());
                 ui.strong(texts.quantity_label());
@@ -472,7 +472,7 @@ impl FreecutApp {
             .striped(true)
             .num_columns(9)
             .show(ui, |ui| {
-                ui.strong("ID");
+                ui.strong(UiTexts::id_column_label());
                 ui.strong(texts.label_column_label());
                 ui.strong(texts.width_label());
                 ui.strong(texts.length_label());
@@ -1173,15 +1173,14 @@ fn selected_piece_details(ui: &mut egui::Ui, state: &FreecutAppState, texts: UiT
                 ui.end_row();
 
                 ui.label(texts.position_dimensions_heading());
-                ui.label(format!(
-                    "x {}, y {}, {} x {}",
+                ui.label(UiTexts::position_dimensions_value(
                     format_length(details.placed_piece.rect.x, state.project.settings.unit),
                     format_length(details.placed_piece.rect.y, state.project.settings.unit),
                     format_length(details.placed_piece.rect.width, state.project.settings.unit),
                     format_length(
                         details.placed_piece.rect.length,
-                        state.project.settings.unit
-                    )
+                        state.project.settings.unit,
+                    ),
                 ));
                 ui.end_row();
 
@@ -1287,8 +1286,9 @@ fn reset_project(state: &mut FreecutAppState) {
 
 fn save_project_from_ui(state: &mut FreecutAppState) {
     if state.project_path.trim().is_empty() {
+        let texts = UiTexts::new(state.language);
         let Some(path) = FileDialog::new()
-            .add_filter("Freecut project", &[PROJECT_FILE_EXTENSION])
+            .add_filter(texts.project_file_filter_label(), &[PROJECT_FILE_EXTENSION])
             .set_file_name(format!("project.{PROJECT_FILE_EXTENSION}"))
             .save_file()
         else {
@@ -1302,8 +1302,9 @@ fn save_project_from_ui(state: &mut FreecutAppState) {
 
 fn load_project_from_ui(state: &mut FreecutAppState) {
     if state.project_path.trim().is_empty() {
+        let texts = UiTexts::new(state.language);
         let Some(path) = FileDialog::new()
-            .add_filter("Freecut project", &[PROJECT_FILE_EXTENSION])
+            .add_filter(texts.project_file_filter_label(), &[PROJECT_FILE_EXTENSION])
             .pick_file()
         else {
             return;
@@ -1316,8 +1317,9 @@ fn load_project_from_ui(state: &mut FreecutAppState) {
 
 fn import_csv_from_ui(state: &mut FreecutAppState) {
     if state.csv_import_path.trim().is_empty() {
+        let texts = UiTexts::new(state.language);
         let Some(path) = FileDialog::new()
-            .add_filter("CSV files", &["csv"])
+            .add_filter(texts.csv_files_filter_label(), &["csv"])
             .pick_file()
         else {
             return;
@@ -1330,8 +1332,9 @@ fn import_csv_from_ui(state: &mut FreecutAppState) {
 
 fn export_solution_from_ui(state: &mut FreecutAppState) {
     if state.export_path.trim().is_empty() {
+        let texts = UiTexts::new(state.language);
         let Some(path) = FileDialog::new()
-            .add_filter("PDF files", &["pdf"])
+            .add_filter(texts.pdf_files_filter_label(), &["pdf"])
             .set_file_name("solution.pdf")
             .save_file()
         else {
@@ -1399,7 +1402,10 @@ fn load_project_from_state_path(state: &mut FreecutAppState) {
 }
 
 fn export_solution_from_state_path(state: &mut FreecutAppState) {
-    export_solution_from_state_path_with_opener(state, open_pdf_document);
+    let language = state.language;
+    export_solution_from_state_path_with_opener(state, move |path| {
+        open_pdf_document(path, language)
+    });
 }
 
 fn export_solution_from_state_path_with_opener(
@@ -1454,7 +1460,7 @@ fn export_solution_from_state_path_with_opener(
     }
 }
 
-fn open_pdf_document(path: &str) -> std::io::Result<()> {
+fn open_pdf_document(path: &str, _language: UiLanguage) -> std::io::Result<()> {
     #[cfg(target_os = "linux")]
     {
         spawn_pdf_opener("xdg-open", path)
@@ -1475,7 +1481,7 @@ fn open_pdf_document(path: &str) -> std::io::Result<()> {
         let _ = path;
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
-            "opening PDFs is not supported on this platform",
+            UiTexts::new(_language).unsupported_pdf_open_message(),
         ))
     }
 }
@@ -2606,14 +2612,20 @@ mod tests {
         assert_eq!(german.effort_label(OptimizerEffort::Thorough), "Gründlich");
         assert_eq!(english.project_file_heading(), "Project file");
         assert_eq!(german.project_file_heading(), "Projektdatei");
+        assert_eq!(english.project_file_filter_label(), "Freecut project");
+        assert_eq!(german.project_file_filter_label(), "Freecut-Projekt");
         assert_eq!(english.csv_import_heading(), "CSV import");
         assert_eq!(german.csv_import_heading(), "CSV-Import");
+        assert_eq!(english.csv_files_filter_label(), "CSV files");
+        assert_eq!(german.csv_files_filter_label(), "CSV-Dateien");
         assert_eq!(english.stock_editor_heading(), "Stock pieces");
         assert_eq!(german.stock_editor_heading(), "Rohteile");
         assert_eq!(english.cut_editor_heading(), "Cut pieces");
         assert_eq!(german.cut_editor_heading(), "Zuschnitte");
         assert_eq!(english.pdf_export_heading(), "PDF export");
         assert_eq!(german.pdf_export_heading(), "PDF-Export");
+        assert_eq!(english.pdf_files_filter_label(), "PDF files");
+        assert_eq!(german.pdf_files_filter_label(), "PDF-Dateien");
         assert_eq!(
             english.open_pdf_after_export_label(),
             "Open PDF after export"
@@ -2621,6 +2633,22 @@ mod tests {
         assert_eq!(
             german.open_pdf_after_export_label(),
             "PDF nach dem Export öffnen"
+        );
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            assert_eq!(
+                english.unsupported_pdf_open_message(),
+                "opening PDFs is not supported on this platform"
+            );
+            assert_eq!(
+                german.unsupported_pdf_open_message(),
+                "Das Öffnen von PDFs wird auf dieser Plattform nicht unterstützt"
+            );
+        }
+        assert_eq!(UiTexts::id_column_label(), "ID");
+        assert_eq!(
+            UiTexts::position_dimensions_value("1", "2", "3", "4"),
+            "x 1, y 2, 3 x 4"
         );
         assert_eq!(english.solution_heading(), "Solution");
         assert_eq!(german.solution_heading(), "Lösung");
