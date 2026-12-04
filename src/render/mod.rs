@@ -319,11 +319,19 @@ pub enum CutOrientation {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CutEdge {
+    Start,
+    End,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cut {
     work_rect: Rect,
     orientation: CutOrientation,
     offset: u32,
     kerf_width: u32,
+    clipped_kerf_width: u32,
+    edge: Option<CutEdge>,
 }
 
 impl Cut {
@@ -349,6 +357,45 @@ impl Cut {
             orientation,
             offset,
             kerf_width,
+            clipped_kerf_width: kerf_width,
+            edge: None,
+        })
+    }
+
+    #[must_use]
+    pub fn edge_trim(
+        work_rect: Rect,
+        orientation: CutOrientation,
+        edge: CutEdge,
+        clipped_kerf_width: u32,
+        kerf_width: u32,
+    ) -> Option<Self> {
+        let span = match orientation {
+            CutOrientation::Horizontal => work_rect.length,
+            CutOrientation::Vertical => work_rect.width,
+        };
+
+        if work_rect.width == 0
+            || work_rect.length == 0
+            || clipped_kerf_width == 0
+            || clipped_kerf_width > kerf_width
+            || clipped_kerf_width >= span
+        {
+            return None;
+        }
+
+        let offset = match edge {
+            CutEdge::Start => 0,
+            CutEdge::End => span - clipped_kerf_width,
+        };
+
+        Some(Self {
+            work_rect,
+            orientation,
+            offset,
+            kerf_width,
+            clipped_kerf_width,
+            edge: Some(edge),
         })
     }
 
@@ -371,6 +418,16 @@ impl Cut {
     pub fn kerf_width(&self) -> u32 {
         self.kerf_width
     }
+
+    #[must_use]
+    pub fn clipped_kerf_width(&self) -> u32 {
+        self.clipped_kerf_width
+    }
+
+    #[must_use]
+    pub fn edge(&self) -> Option<CutEdge> {
+        self.edge
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -379,6 +436,10 @@ pub enum SliceNode {
         cut: Cut,
         first: Box<SliceNode>,
         second: Box<SliceNode>,
+    },
+    EdgeCut {
+        cut: Cut,
+        remaining: Box<SliceNode>,
     },
     Leaf {
         rect: Rect,
@@ -393,6 +454,14 @@ impl SliceNode {
             cut,
             first: Box::new(first),
             second: Box::new(second),
+        }
+    }
+
+    #[must_use]
+    pub fn edge_cut(cut: Cut, remaining: SliceNode) -> Self {
+        Self::EdgeCut {
+            cut,
+            remaining: Box::new(remaining),
         }
     }
 
@@ -426,6 +495,10 @@ impl<'a> Iterator for PreorderCuts<'a> {
                 SliceNode::Cut { cut, first, second } => {
                     self.stack.push(second);
                     self.stack.push(first);
+                    return Some(cut);
+                }
+                SliceNode::EdgeCut { cut, remaining } => {
+                    self.stack.push(remaining);
                     return Some(cut);
                 }
                 SliceNode::Leaf { .. } => {}
@@ -468,7 +541,7 @@ pub fn solution_sheet_kerf_geometries(
 #[must_use]
 pub fn cut_kerf_geometry(cut: &Cut) -> CutKerfGeometry {
     let work_rect = cut.work_rect();
-    let kerf_width = cut.kerf_width();
+    let kerf_width = cut.clipped_kerf_width();
 
     match (cut.orientation(), kerf_width) {
         (CutOrientation::Horizontal, 0) => {
@@ -740,6 +813,48 @@ mod tests {
     }
 
     #[test]
+    fn edge_trim_clips_kerf_at_the_panel_boundary() {
+        let work_rect = rect(100, 50);
+        let leading =
+            Cut::edge_trim(work_rect, CutOrientation::Vertical, CutEdge::Start, 1, 3).unwrap();
+        let trailing =
+            Cut::edge_trim(work_rect, CutOrientation::Horizontal, CutEdge::End, 2, 3).unwrap();
+
+        assert_eq!(leading.offset(), 0);
+        assert_eq!(leading.kerf_width(), 3);
+        assert_eq!(leading.clipped_kerf_width(), 1);
+        assert_eq!(
+            cut_kerf_geometry(&leading),
+            CutKerfGeometry::KerfRect(Rect {
+                x: 0,
+                y: 0,
+                width: 1,
+                length: 50,
+            })
+        );
+        assert_eq!(trailing.offset(), 48);
+        assert_eq!(trailing.clipped_kerf_width(), 2);
+        assert_eq!(
+            cut_kerf_geometry(&trailing),
+            CutKerfGeometry::KerfRect(Rect {
+                x: 0,
+                y: 48,
+                width: 100,
+                length: 2,
+            })
+        );
+
+        assert_eq!(
+            Cut::edge_trim(work_rect, CutOrientation::Vertical, CutEdge::Start, 4, 3),
+            None
+        );
+        assert_eq!(
+            Cut::edge_trim(work_rect, CutOrientation::Vertical, CutEdge::End, 0, 3),
+            None
+        );
+    }
+
+    #[test]
     fn preorder_cuts_visits_parent_before_child_subtrees() {
         let root_cut = Cut::new(rect(100, 80), CutOrientation::Horizontal, 50, 3).unwrap();
         let first_child_cut = Cut::new(rect(100, 50), CutOrientation::Vertical, 60, 3).unwrap();
@@ -785,6 +900,61 @@ mod tests {
         let tree = SliceNode::leaf(rect(100, 50), LeafKind::Waste);
 
         assert_eq!(tree.preorder_cuts().next(), None);
+    }
+
+    #[test]
+    fn preorder_cuts_visits_edge_trim_and_its_remaining_subtree() {
+        let edge_cut = Cut::edge_trim(
+            rect(100, 50),
+            CutOrientation::Vertical,
+            CutEdge::Start,
+            1,
+            3,
+        )
+        .unwrap();
+        let inner_cut = Cut::new(
+            Rect {
+                x: 1,
+                y: 0,
+                width: 99,
+                length: 50,
+            },
+            CutOrientation::Vertical,
+            40,
+            3,
+        )
+        .unwrap();
+        let tree = SliceNode::edge_cut(
+            edge_cut,
+            SliceNode::cut(
+                inner_cut,
+                SliceNode::leaf(
+                    Rect {
+                        x: 1,
+                        y: 0,
+                        width: 40,
+                        length: 50,
+                    },
+                    LeafKind::Waste,
+                ),
+                SliceNode::leaf(
+                    Rect {
+                        x: 44,
+                        y: 0,
+                        width: 56,
+                        length: 50,
+                    },
+                    LeafKind::Waste,
+                ),
+            ),
+        );
+
+        assert_eq!(
+            tree.preorder_cuts()
+                .map(|cut| cut.orientation())
+                .collect::<Vec<_>>(),
+            vec![CutOrientation::Vertical, CutOrientation::Vertical]
+        );
     }
 
     fn solution_sheet(width: u32, length: u32) -> SolutionSheet {

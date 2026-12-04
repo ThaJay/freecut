@@ -6,8 +6,9 @@
 use crate::{
     domain::{effective_cut_pattern, LayoutKind, PatternDirection, PieceId, Project},
     render::{
-        rects_intersect, subtract_rect, Cut as GuideCut, CutOrientation, LeafKind as GuideLeafKind,
-        PlacedPiece, Rect, SliceNode as GuideSliceNode, Solution, SolutionSheet,
+        rects_intersect, subtract_rect, Cut as GuideCut, CutEdge as GuideCutEdge, CutOrientation,
+        LeafKind as GuideLeafKind, PlacedPiece, Rect, SliceNode as GuideSliceNode, Solution,
+        SolutionSheet,
     },
 };
 
@@ -1408,6 +1409,10 @@ enum GuillotineSliceNode {
         first: Box<GuillotineSliceNode>,
         second: Box<GuillotineSliceNode>,
     },
+    EdgeCut {
+        cut: GuideCut,
+        remaining: Box<GuillotineSliceNode>,
+    },
     Leaf {
         rect: Rect,
         kind: GuillotineLeafKind,
@@ -1420,6 +1425,13 @@ impl GuillotineSliceNode {
             cut,
             first: Box::new(first),
             second: Box::new(second),
+        }
+    }
+
+    fn edge_cut(cut: GuideCut, remaining: Self) -> Self {
+        Self::EdgeCut {
+            cut,
+            remaining: Box::new(remaining),
         }
     }
 
@@ -1456,6 +1468,7 @@ impl GuillotineSliceNode {
                 first.replace_free_leaf(target, replacement.clone())
                     || second.replace_free_leaf(target, replacement)
             }
+            Self::EdgeCut { remaining, .. } => remaining.replace_free_leaf(target, replacement),
             Self::Leaf {
                 rect,
                 kind: GuillotineLeafKind::Free,
@@ -1476,6 +1489,11 @@ impl GuillotineSliceNode {
                 cuts.extend(second.preorder_cuts());
                 cuts
             }
+            Self::EdgeCut { cut, remaining } => {
+                let mut cuts = vec![*cut];
+                cuts.extend(remaining.preorder_cuts());
+                cuts
+            }
             Self::Leaf { .. } => Vec::new(),
         }
     }
@@ -1487,6 +1505,7 @@ impl GuillotineSliceNode {
                 rects.extend(second.free_leaf_rects());
                 rects
             }
+            Self::EdgeCut { remaining, .. } => remaining.free_leaf_rects(),
             Self::Leaf {
                 rect,
                 kind: GuillotineLeafKind::Free,
@@ -1503,6 +1522,7 @@ impl GuillotineSliceNode {
                 records.extend(second.cut_piece_leaf_records());
                 records
             }
+            Self::EdgeCut { remaining, .. } => remaining.cut_piece_leaf_records(),
             Self::Leaf {
                 rect,
                 kind: GuillotineLeafKind::CutPiece { cut_id, instance },
@@ -1520,6 +1540,9 @@ impl From<&GuillotineSliceNode> for GuideSliceNode {
                 GuideSliceNode::from(first.as_ref()),
                 GuideSliceNode::from(second.as_ref()),
             ),
+            GuillotineSliceNode::EdgeCut { cut, remaining } => {
+                GuideSliceNode::edge_cut(*cut, GuideSliceNode::from(remaining.as_ref()))
+            }
             GuillotineSliceNode::Leaf { rect, kind } => {
                 GuideSliceNode::leaf(*rect, GuideLeafKind::from(*kind))
             }
@@ -1770,80 +1793,114 @@ fn trim_piece_to_panel(
         return None;
     }
 
-    let panel_right = panel.x.checked_add(panel.width)?;
-    let panel_bottom = panel.y.checked_add(panel.length)?;
-    let piece_right = piece.rect.x.checked_add(piece.rect.width)?;
-    let piece_bottom = piece.rect.y.checked_add(piece.rect.length)?;
+    for orientation in [CutOrientation::Vertical, CutOrientation::Horizontal] {
+        let panel_start = rect_axis_origin(panel, orientation);
+        let panel_end = panel_start.checked_add(rect_axis_span(panel, orientation))?;
+        let piece_start = rect_axis_origin(piece.rect, orientation);
+        let piece_end = piece_start.checked_add(rect_axis_span(piece.rect, orientation))?;
 
-    if piece.rect.x > panel.x {
-        let margin = piece.rect.x - panel.x;
-        if margin <= kerf_width {
-            return None;
+        for (edge, margin) in [
+            (GuideCutEdge::Start, piece_start.checked_sub(panel_start)?),
+            (GuideCutEdge::End, panel_end.checked_sub(piece_end)?),
+        ] {
+            if margin > 0 {
+                return trim_piece_at_panel_edge(
+                    panel,
+                    piece,
+                    orientation,
+                    edge,
+                    margin,
+                    kerf_width,
+                );
+            }
         }
-        let offset = margin - kerf_width;
-        let cut = GuideCut::new(panel, CutOrientation::Vertical, offset, kerf_width)?;
-        let (waste, part_panel) =
-            guillotine_cut_children(panel, CutOrientation::Vertical, offset, kerf_width)?;
-        let part = trim_piece_to_panel(part_panel, piece, kerf_width)?;
-        return Some(GuillotineSliceNode::cut(
-            cut,
-            GuillotineSliceNode::free(waste),
-            part,
-        ));
-    }
-
-    if piece_right < panel_right {
-        let margin = panel_right - piece_right;
-        if margin <= kerf_width {
-            return None;
-        }
-        let offset = piece_right - panel.x;
-        let cut = GuideCut::new(panel, CutOrientation::Vertical, offset, kerf_width)?;
-        let (part_panel, waste) =
-            guillotine_cut_children(panel, CutOrientation::Vertical, offset, kerf_width)?;
-        let part = trim_piece_to_panel(part_panel, piece, kerf_width)?;
-        return Some(GuillotineSliceNode::cut(
-            cut,
-            part,
-            GuillotineSliceNode::free(waste),
-        ));
-    }
-
-    if piece.rect.y > panel.y {
-        let margin = piece.rect.y - panel.y;
-        if margin <= kerf_width {
-            return None;
-        }
-        let offset = margin - kerf_width;
-        let cut = GuideCut::new(panel, CutOrientation::Horizontal, offset, kerf_width)?;
-        let (waste, part_panel) =
-            guillotine_cut_children(panel, CutOrientation::Horizontal, offset, kerf_width)?;
-        let part = trim_piece_to_panel(part_panel, piece, kerf_width)?;
-        return Some(GuillotineSliceNode::cut(
-            cut,
-            GuillotineSliceNode::free(waste),
-            part,
-        ));
-    }
-
-    if piece_bottom < panel_bottom {
-        let margin = panel_bottom - piece_bottom;
-        if margin <= kerf_width {
-            return None;
-        }
-        let offset = piece_bottom - panel.y;
-        let cut = GuideCut::new(panel, CutOrientation::Horizontal, offset, kerf_width)?;
-        let (part_panel, waste) =
-            guillotine_cut_children(panel, CutOrientation::Horizontal, offset, kerf_width)?;
-        let part = trim_piece_to_panel(part_panel, piece, kerf_width)?;
-        return Some(GuillotineSliceNode::cut(
-            cut,
-            part,
-            GuillotineSliceNode::free(waste),
-        ));
     }
 
     (panel == piece.rect).then(|| GuillotineSliceNode::placed_piece(piece))
+}
+
+fn trim_piece_at_panel_edge(
+    panel: Rect,
+    piece: &PlacedPiece,
+    orientation: CutOrientation,
+    edge: GuideCutEdge,
+    margin: u32,
+    kerf_width: u32,
+) -> Option<GuillotineSliceNode> {
+    if margin <= kerf_width {
+        let cut = GuideCut::edge_trim(panel, orientation, edge, margin, kerf_width)?;
+        let part_panel = trim_rect_at_edge(panel, orientation, edge, margin)?;
+        let part = trim_piece_to_panel(part_panel, piece, kerf_width)?;
+        return Some(GuillotineSliceNode::edge_cut(cut, part));
+    }
+
+    let offset = match edge {
+        GuideCutEdge::Start => margin - kerf_width,
+        GuideCutEdge::End => rect_axis_span(panel, orientation) - margin,
+    };
+    let cut = GuideCut::new(panel, orientation, offset, kerf_width)?;
+    let (first, second) = guillotine_cut_children(panel, orientation, offset, kerf_width)?;
+    let (part_panel, waste_panel) = match edge {
+        GuideCutEdge::Start => (second, first),
+        GuideCutEdge::End => (first, second),
+    };
+    let part = trim_piece_to_panel(part_panel, piece, kerf_width)?;
+
+    Some(match edge {
+        GuideCutEdge::Start => {
+            GuillotineSliceNode::cut(cut, GuillotineSliceNode::free(waste_panel), part)
+        }
+        GuideCutEdge::End => {
+            GuillotineSliceNode::cut(cut, part, GuillotineSliceNode::free(waste_panel))
+        }
+    })
+}
+
+fn rect_axis_origin(rect: Rect, orientation: CutOrientation) -> u32 {
+    match orientation {
+        CutOrientation::Horizontal => rect.y,
+        CutOrientation::Vertical => rect.x,
+    }
+}
+
+fn rect_axis_span(rect: Rect, orientation: CutOrientation) -> u32 {
+    match orientation {
+        CutOrientation::Horizontal => rect.length,
+        CutOrientation::Vertical => rect.width,
+    }
+}
+
+fn trim_rect_at_edge(
+    rect: Rect,
+    orientation: CutOrientation,
+    edge: GuideCutEdge,
+    margin: u32,
+) -> Option<Rect> {
+    let span = rect_axis_span(rect, orientation);
+    if margin >= span {
+        return None;
+    }
+
+    Some(match (orientation, edge) {
+        (CutOrientation::Vertical, GuideCutEdge::Start) => Rect {
+            x: rect.x.checked_add(margin)?,
+            width: span - margin,
+            ..rect
+        },
+        (CutOrientation::Vertical, GuideCutEdge::End) => Rect {
+            width: span - margin,
+            ..rect
+        },
+        (CutOrientation::Horizontal, GuideCutEdge::Start) => Rect {
+            y: rect.y.checked_add(margin)?,
+            length: span - margin,
+            ..rect
+        },
+        (CutOrientation::Horizontal, GuideCutEdge::End) => Rect {
+            length: span - margin,
+            ..rect
+        },
+    })
 }
 
 fn guillotine_insert_subtree(
@@ -2932,6 +2989,7 @@ mod tests {
                 records.extend(render_cut_piece_leaf_records(second));
                 records
             }
+            GuideSliceNode::EdgeCut { remaining, .. } => render_cut_piece_leaf_records(remaining),
             GuideSliceNode::Leaf {
                 rect,
                 kind: GuideLeafKind::CutPiece { cut_id, instance },
@@ -2947,6 +3005,7 @@ mod tests {
                 rects.extend(render_waste_leaf_rects(second));
                 rects
             }
+            GuideSliceNode::EdgeCut { remaining, .. } => render_waste_leaf_rects(remaining),
             GuideSliceNode::Leaf {
                 rect,
                 kind: GuideLeafKind::Waste,
@@ -3003,6 +3062,47 @@ mod tests {
                             }
                         );
                     }
+                }
+
+                work_rect
+            }
+            GuillotineSliceNode::EdgeCut { cut, remaining } => {
+                let work_rect = cut.work_rect();
+                let remaining_rect = assert_slicing_tree_geometry(remaining);
+                let clipped_kerf_width = cut.clipped_kerf_width();
+
+                match (cut.orientation(), cut.edge()) {
+                    (CutOrientation::Horizontal, Some(GuideCutEdge::Start)) => assert_eq!(
+                        remaining_rect,
+                        Rect {
+                            y: work_rect.y + clipped_kerf_width,
+                            length: work_rect.length - clipped_kerf_width,
+                            ..work_rect
+                        }
+                    ),
+                    (CutOrientation::Horizontal, Some(GuideCutEdge::End)) => assert_eq!(
+                        remaining_rect,
+                        Rect {
+                            length: work_rect.length - clipped_kerf_width,
+                            ..work_rect
+                        }
+                    ),
+                    (CutOrientation::Vertical, Some(GuideCutEdge::Start)) => assert_eq!(
+                        remaining_rect,
+                        Rect {
+                            x: work_rect.x + clipped_kerf_width,
+                            width: work_rect.width - clipped_kerf_width,
+                            ..work_rect
+                        }
+                    ),
+                    (CutOrientation::Vertical, Some(GuideCutEdge::End)) => assert_eq!(
+                        remaining_rect,
+                        Rect {
+                            width: work_rect.width - clipped_kerf_width,
+                            ..work_rect
+                        }
+                    ),
+                    (_, None) => panic!("edge-cut node must contain an edge cut"),
                 }
 
                 work_rect
@@ -6095,6 +6195,78 @@ mod tests {
         );
 
         assert!(sheet.into_solution_sheet().cutting_guide.is_some());
+    }
+
+    #[test]
+    fn trims_edge_offcuts_no_wider_than_kerf_without_creating_offcut_children() {
+        let panel = Rect {
+            x: 0,
+            y: 0,
+            width: 100,
+            length: 100,
+        };
+        let edge_cases = [
+            (CutOrientation::Vertical, GuideCutEdge::Start),
+            (CutOrientation::Vertical, GuideCutEdge::End),
+            (CutOrientation::Horizontal, GuideCutEdge::Start),
+            (CutOrientation::Horizontal, GuideCutEdge::End),
+        ];
+
+        for (orientation, edge) in edge_cases {
+            for (margin, expects_edge_cut) in [(1, true), (3, true), (4, false)] {
+                let piece_rect = match (orientation, edge) {
+                    (CutOrientation::Vertical, GuideCutEdge::Start) => Rect {
+                        x: margin,
+                        width: panel.width - margin,
+                        ..panel
+                    },
+                    (CutOrientation::Vertical, GuideCutEdge::End) => Rect {
+                        width: panel.width - margin,
+                        ..panel
+                    },
+                    (CutOrientation::Horizontal, GuideCutEdge::Start) => Rect {
+                        y: margin,
+                        length: panel.length - margin,
+                        ..panel
+                    },
+                    (CutOrientation::Horizontal, GuideCutEdge::End) => Rect {
+                        length: panel.length - margin,
+                        ..panel
+                    },
+                };
+                let piece = PlacedPiece {
+                    cut_id: PieceId(7),
+                    instance: 0,
+                    rect: piece_rect,
+                    pattern: PatternDirection::None,
+                    rotated: false,
+                };
+                let tree = trim_piece_to_panel(panel, &piece, 3)
+                    .expect("piece margin should be trimmable");
+
+                assert_eq!(assert_slicing_tree_geometry(&tree), panel);
+                assert_eq!(
+                    tree.cut_piece_leaf_records(),
+                    vec![(piece.cut_id, piece.instance, piece.rect)]
+                );
+                let cuts = tree.preorder_cuts();
+                assert_eq!(cuts.len(), 1);
+                assert_eq!(cuts[0].orientation(), orientation);
+                assert_eq!(cuts[0].kerf_width(), 3);
+                assert_eq!(
+                    cuts[0].edge(),
+                    if expects_edge_cut { Some(edge) } else { None }
+                );
+                assert_eq!(
+                    cuts[0].clipped_kerf_width(),
+                    if expects_edge_cut { margin } else { 3 }
+                );
+                assert_eq!(
+                    tree.free_leaf_rects().len(),
+                    if expects_edge_cut { 0 } else { 1 }
+                );
+            }
+        }
     }
 
     #[test]
