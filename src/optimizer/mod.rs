@@ -83,6 +83,7 @@ impl BaselineOptimizer {
                 layout: LayoutKind::Guillotine,
                 sheets: Vec::new(),
                 fitness: Some(1.0),
+                kerf_width: project.settings.kerf_width,
                 part_margin,
             });
         }
@@ -224,7 +225,7 @@ where
         run_population_generations(population, config, kerf_width, B::default_heuristic());
 
     select_best_valid_candidate(population)
-        .map(|candidate| candidate.into_solution(layout))
+        .map(|candidate| candidate.into_solution(layout, kerf_width))
         .ok_or(OptimizeError::NoSolution)
 }
 
@@ -1148,7 +1149,7 @@ where
         }
     }
 
-    fn into_solution(self, layout: LayoutKind) -> Solution {
+    fn into_solution(self, layout: LayoutKind, kerf_width: u32) -> Solution {
         debug_assert_eq!(self.used_stock_keys().len(), self.bins.len());
         debug_assert_eq!(self.used_stock_instances().len(), self.bins.len());
 
@@ -1157,6 +1158,7 @@ where
             layout,
             sheets: self.bins.into_iter().map(B::into_solution_sheet).collect(),
             fitness,
+            kerf_width,
             part_margin: None,
         }
     }
@@ -1517,7 +1519,13 @@ impl GuillotineSheet {
             .unwrap_or_else(|| self.free_rects.clone());
         let cutting_guide_tree = match self.slicing_tree.as_ref() {
             Some(tree) if self.part_margin > 0 => {
-                center_rough_cuts(tree, stock_rect, self.kerf_width)
+                let balanced_tree = reconstruct_balanced_guillotine_slicing_tree(
+                    stock_rect,
+                    &self.placed_pieces,
+                    self.kerf_width,
+                )
+                .unwrap_or_else(|| tree.clone());
+                center_rough_cuts(&balanced_tree, stock_rect, self.kerf_width)
             }
             Some(tree) => Some(tree.clone()),
             None => None,
@@ -1730,6 +1738,21 @@ fn reconstruct_guillotine_slicing_tree(
     )
 }
 
+fn reconstruct_balanced_guillotine_slicing_tree(
+    stock_rect: Rect,
+    placed_pieces: &[PlacedPiece],
+    kerf_width: u32,
+) -> Option<GuillotineSliceNode> {
+    let piece_indices = (0..placed_pieces.len()).collect::<Vec<_>>();
+    reconstruct_balanced_guillotine_subtree(
+        stock_rect,
+        &piece_indices,
+        placed_pieces,
+        kerf_width,
+        &mut HashSet::new(),
+    )
+}
+
 fn center_rough_cuts(
     node: &GuillotineSliceNode,
     panel: Rect,
@@ -1877,6 +1900,206 @@ fn reconstruct_guillotine_subtree(
 
     impossible.insert(state);
     None
+}
+
+struct BalancedGuillotineCutCandidate {
+    cut: GuideCut,
+    first_rect: Rect,
+    second_rect: Rect,
+    first_pieces: Vec<usize>,
+    second_pieces: Vec<usize>,
+    smallest_chunk_area: u64,
+    total_chunk_area: u64,
+}
+
+fn reconstruct_balanced_guillotine_subtree(
+    panel: Rect,
+    piece_indices: &[usize],
+    placed_pieces: &[PlacedPiece],
+    kerf_width: u32,
+    impossible: &mut HashSet<GuillotineSearchState>,
+) -> Option<GuillotineSliceNode> {
+    if piece_indices.is_empty() {
+        return Some(GuillotineSliceNode::free(panel));
+    }
+
+    if piece_indices
+        .iter()
+        .any(|&index| !rect_contains(panel, placed_pieces[index].rect))
+    {
+        return None;
+    }
+
+    if piece_indices.len() == 1 {
+        return trim_piece_to_panel(panel, &placed_pieces[piece_indices[0]], kerf_width);
+    }
+
+    let state = GuillotineSearchState {
+        piece_indices: piece_indices.to_vec(),
+        x: panel.x,
+        y: panel.y,
+        width: panel.width,
+        length: panel.length,
+    };
+    if impossible.contains(&state) {
+        return None;
+    }
+
+    let mut candidates =
+        balanced_guillotine_cut_candidates(panel, piece_indices, placed_pieces, kerf_width);
+    candidates.sort_by(|left, right| {
+        balanced_orientation_priority(left.cut.orientation())
+            .cmp(&balanced_orientation_priority(right.cut.orientation()))
+            .then_with(|| right.smallest_chunk_area.cmp(&left.smallest_chunk_area))
+            .then_with(|| right.total_chunk_area.cmp(&left.total_chunk_area))
+            .then_with(|| left.cut.offset().cmp(&right.cut.offset()))
+    });
+
+    for candidate in candidates {
+        if let Some(first) = reconstruct_balanced_guillotine_subtree(
+            candidate.first_rect,
+            &candidate.first_pieces,
+            placed_pieces,
+            kerf_width,
+            impossible,
+        ) {
+            if let Some(second) = reconstruct_balanced_guillotine_subtree(
+                candidate.second_rect,
+                &candidate.second_pieces,
+                placed_pieces,
+                kerf_width,
+                impossible,
+            ) {
+                return Some(GuillotineSliceNode::cut(candidate.cut, first, second));
+            }
+        }
+    }
+
+    impossible.insert(state);
+    None
+}
+
+fn balanced_guillotine_cut_candidates(
+    panel: Rect,
+    piece_indices: &[usize],
+    placed_pieces: &[PlacedPiece],
+    kerf_width: u32,
+) -> Vec<BalancedGuillotineCutCandidate> {
+    let mut candidates = Vec::new();
+    let mut seen_partitions = HashSet::new();
+
+    for orientation in [CutOrientation::Vertical, CutOrientation::Horizontal] {
+        for offset in
+            reconstruction_cut_offsets(panel, piece_indices, placed_pieces, orientation, kerf_width)
+        {
+            let Some((first_pieces, second_pieces)) = partition_placed_pieces(
+                panel,
+                piece_indices,
+                placed_pieces,
+                orientation,
+                offset,
+                kerf_width,
+            ) else {
+                continue;
+            };
+            if first_pieces.is_empty() || second_pieces.is_empty() {
+                continue;
+            }
+
+            let partition_key = (
+                balanced_orientation_priority(orientation),
+                first_pieces.clone(),
+                second_pieces.clone(),
+            );
+            if !seen_partitions.insert(partition_key) {
+                continue;
+            }
+
+            let Some((_, first_end)) =
+                placed_piece_axis_bounds(&first_pieces, placed_pieces, orientation)
+            else {
+                continue;
+            };
+            let Some((second_start, _)) =
+                placed_piece_axis_bounds(&second_pieces, placed_pieces, orientation)
+            else {
+                continue;
+            };
+            let Some(clearance) = second_start
+                .checked_sub(first_end)
+                .and_then(|gap| gap.checked_sub(kerf_width))
+            else {
+                continue;
+            };
+            let Some(centered_offset) = first_end
+                .checked_add(clearance / 2)
+                .and_then(|position| position.checked_sub(rect_axis_origin(panel, orientation)))
+            else {
+                continue;
+            };
+            let Some(cut) = GuideCut::new(panel, orientation, centered_offset, kerf_width) else {
+                continue;
+            };
+            let Some((first_rect, second_rect)) =
+                guillotine_cut_children(panel, orientation, centered_offset, kerf_width)
+            else {
+                continue;
+            };
+            let Some((centered_first, centered_second)) = partition_placed_pieces(
+                panel,
+                piece_indices,
+                placed_pieces,
+                orientation,
+                centered_offset,
+                kerf_width,
+            ) else {
+                continue;
+            };
+            if centered_first != first_pieces || centered_second != second_pieces {
+                continue;
+            }
+
+            let first_area = u64::from(first_rect.width) * u64::from(first_rect.length);
+            let second_area = u64::from(second_rect.width) * u64::from(second_rect.length);
+            candidates.push(BalancedGuillotineCutCandidate {
+                cut,
+                first_rect,
+                second_rect,
+                first_pieces,
+                second_pieces,
+                smallest_chunk_area: first_area.min(second_area),
+                total_chunk_area: first_area + second_area,
+            });
+        }
+    }
+
+    candidates
+}
+
+fn placed_piece_axis_bounds(
+    piece_indices: &[usize],
+    placed_pieces: &[PlacedPiece],
+    orientation: CutOrientation,
+) -> Option<(u32, u32)> {
+    let mut pieces = piece_indices.iter();
+    let first_rect = placed_pieces[*pieces.next()?].rect;
+    let mut start = rect_axis_origin(first_rect, orientation);
+    let mut end = start.checked_add(rect_axis_span(first_rect, orientation))?;
+    for &index in pieces {
+        let rect = placed_pieces[index].rect;
+        let piece_start = rect_axis_origin(rect, orientation);
+        let piece_end = piece_start.checked_add(rect_axis_span(rect, orientation))?;
+        start = start.min(piece_start);
+        end = end.max(piece_end);
+    }
+    Some((start, end))
+}
+
+fn balanced_orientation_priority(orientation: CutOrientation) -> u8 {
+    match orientation {
+        CutOrientation::Vertical => 0,
+        CutOrientation::Horizontal => 1,
+    }
 }
 
 fn reconstruction_cut_offsets(
@@ -3027,9 +3250,10 @@ mod tests {
     where
         B: PackingBackend,
     {
+        let kerf_width = instance.kerf_width;
         let candidate = first_fit_candidate::<B>(instance);
         if candidate.is_valid() {
-            Ok(candidate.into_solution(LayoutKind::Guillotine))
+            Ok(candidate.into_solution(LayoutKind::Guillotine, kerf_width))
         } else {
             Err(OptimizeError::NoSolution)
         }
@@ -3736,6 +3960,51 @@ mod tests {
                 && cut.edge().is_none()
                 && cut.work_rect().length == stock_rect.length
         }));
+    }
+
+    #[test]
+    fn balanced_guide_reconstruction_maximizes_the_smaller_chunk() {
+        let millimeter = TICKS_PER_MILLIMETER;
+        let stock_rect = Rect {
+            x: 0,
+            y: 0,
+            width: 100 * millimeter,
+            length: 20 * millimeter,
+        };
+        let placed_pieces = [0, 30, 80]
+            .into_iter()
+            .zip([1, 2, 3])
+            .map(|(x, id)| PlacedPiece {
+                cut_id: PieceId(id),
+                instance: 0,
+                rect: Rect {
+                    x: x * millimeter,
+                    y: 0,
+                    width: 20 * millimeter,
+                    length: 20 * millimeter,
+                },
+                pattern: PatternDirection::None,
+                rotated: false,
+            })
+            .collect::<Vec<_>>();
+
+        let tree = reconstruct_balanced_guillotine_slicing_tree(
+            stock_rect,
+            &placed_pieces,
+            2 * millimeter,
+        )
+        .expect("three parts should be guillotine-separable");
+        let GuillotineSliceNode::Cut { cut, .. } = tree else {
+            panic!("multiple parts require a root cut");
+        };
+
+        assert_eq!(cut.orientation(), CutOrientation::Vertical);
+        assert_eq!(cut.offset(), 64 * millimeter);
+        let (first, second) =
+            guillotine_cut_children(stock_rect, cut.orientation(), cut.offset(), 2 * millimeter)
+                .expect("balanced root cut yields two chunks");
+        assert_eq!(first.width, 64 * millimeter);
+        assert_eq!(second.width, 34 * millimeter);
     }
 
     #[test]
@@ -5751,7 +6020,7 @@ mod tests {
             },
         );
         let manual_solution = select_best_valid_candidate(manual_population)
-            .map(|candidate| candidate.into_solution(LayoutKind::Guillotine))
+            .map(|candidate| candidate.into_solution(LayoutKind::Guillotine, instance.kerf_width))
             .expect("manual epoch-zero pipeline should produce a solution");
 
         let optimized_solution =
@@ -6938,7 +7207,7 @@ mod tests {
         assert!(candidate.is_valid());
         assert!(candidate.unused_cuts.is_empty());
         assert_solution_within_bounds_and_non_overlapping(
-            &candidate.into_solution(LayoutKind::Guillotine),
+            &candidate.into_solution(LayoutKind::Guillotine, kerf_width),
         );
     }
 

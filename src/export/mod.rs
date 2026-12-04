@@ -3,14 +3,15 @@
 //! The first export target is a small dependency-free PDF writer. It consumes only
 //! the shared render model so GUI preview and file export stay aligned.
 
-use std::{collections::HashMap, fmt, fmt::Write as _, fs, io, path::Path};
+use std::{cmp::Ordering, collections::HashMap, fmt, fmt::Write as _, fs, io, path::Path};
 
 use crate::domain::{CutPiece, LayoutKind, PieceId, Unit};
 use crate::measurement::format_length;
 use crate::render::{
     leftover_graphic_labels, leftover_table_label, piece_graphic_labels, sheet_cut_display_labels,
-    solution_sheet_kerf_geometries, solution_sheet_uses_kerf_base, CutKerfGeometry, CutKerfLine,
-    LeftoverGraphicLabel, PlacedPiece, Rect, Solution, SolutionSheet,
+    solution_sheet_kerf_geometries, solution_sheet_uses_kerf_base, Cut, CutEdge, CutKerfGeometry,
+    CutKerfLine, CutOrientation, LeafKind, LeftoverGraphicLabel, PlacedPiece, Rect, SliceNode,
+    Solution, SolutionSheet,
 };
 
 const PAGE_WIDTH: f64 = 842.0;
@@ -224,6 +225,67 @@ impl CutListRow<'_> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CutPlanStage {
+    Rough,
+    Finish,
+    Cut,
+}
+
+impl CutPlanStage {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Rough => "Rough",
+            Self::Finish => "Finish",
+            Self::Cut => "Cut",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CutPlanStep {
+    cut: Cut,
+    stage: CutPlanStage,
+    chunk_id: usize,
+    part_label: Option<String>,
+}
+
+struct CutPlanPageMetadata {
+    sheet_index: usize,
+    page_index: usize,
+    page_count: usize,
+    total_steps: usize,
+    margin_enabled: bool,
+}
+
+impl CutPlanStep {
+    fn values(&self, step_number: usize, unit: Unit) -> [String; 8] {
+        let work_rect = self.cut.work_rect();
+        let full_span = match self.cut.orientation() {
+            CutOrientation::Vertical => work_rect.length,
+            CutOrientation::Horizontal => work_rect.width,
+        };
+        [
+            step_number.to_string(),
+            self.stage.label().to_string(),
+            format!("Chunk {}", self.chunk_id),
+            match self.cut.orientation() {
+                CutOrientation::Vertical => "X",
+                CutOrientation::Horizontal => "Y",
+            }
+            .to_string(),
+            format_length(self.cut.offset(), unit),
+            format_length(full_span, unit),
+            format!(
+                "{} x {}",
+                format_length(work_rect.width, unit),
+                format_length(work_rect.length, unit)
+            ),
+            self.part_label.clone().unwrap_or_default(),
+        ]
+    }
+}
+
 fn cut_list_rows_by_page<'a>(
     sheet: &'a SolutionSheet,
     display_labels: &'a [String],
@@ -297,6 +359,34 @@ fn sheet_page_contents(
             unit,
             cut_labels,
         ));
+    }
+
+    if let Some(steps) = cut_plan_steps(sheet, solution, display_labels, cut_labels) {
+        let plan_pages = if steps.is_empty() {
+            vec![Vec::new()]
+        } else {
+            steps
+                .chunks(CUT_LIST_ROWS_PER_PAGE)
+                .map(<[CutPlanStep]>::to_vec)
+                .collect()
+        };
+        for (page_index, rows) in plan_pages.iter().enumerate() {
+            pages.push(cut_plan_page_content(
+                CutPlanPageMetadata {
+                    sheet_index: index,
+                    page_index,
+                    page_count: plan_pages.len(),
+                    total_steps: steps.len(),
+                    margin_enabled: solution
+                        .part_margin
+                        .map(|margin| margin > 0)
+                        .unwrap_or(false),
+                },
+                sheet,
+                rows,
+                unit,
+            ));
+        }
     }
 
     pages
@@ -538,6 +628,409 @@ fn add_kerf_geometries(
             }
         }
     }
+}
+
+fn cut_plan_steps(
+    sheet: &SolutionSheet,
+    solution: &Solution,
+    display_labels: &[String],
+    cut_labels: &HashMap<PieceId, &str>,
+) -> Option<Vec<CutPlanStep>> {
+    if solution.layout != LayoutKind::Guillotine {
+        return None;
+    }
+
+    let guide = sheet.cutting_guide.as_ref()?;
+    let margin_enabled = solution
+        .part_margin
+        .map(|margin| margin > 0)
+        .unwrap_or(false);
+    let mut steps = Vec::new();
+    if margin_enabled {
+        let piece_chunks = collect_rough_cut_steps(guide, &mut steps);
+        let mut finish_order = sheet
+            .placed_pieces
+            .iter()
+            .zip(display_labels)
+            .collect::<Vec<_>>();
+        finish_order.sort_by_key(|(piece, _)| {
+            (
+                piece.rect.y,
+                piece.rect.x,
+                piece.rect.length,
+                piece.rect.width,
+                piece.cut_id.0,
+                piece.instance,
+            )
+        });
+
+        for (piece, display_label) in finish_order {
+            let (panel, chunk_id) = piece_chunks
+                .get(&(piece.cut_id, piece.instance))
+                .copied()
+                .expect("margin-aware guide contains every placed part");
+            let part_label = cut_labels
+                .get(&piece.cut_id)
+                .map(|name| format!("#{display_label} {name}"))
+                .unwrap_or_else(|| format!("#{display_label}"));
+            append_finish_cut_steps(
+                panel,
+                piece.rect,
+                chunk_id,
+                part_label,
+                solution.kerf_width,
+                &mut steps,
+            );
+        }
+    } else {
+        let mut next_chunk_id = 1;
+        collect_cut_steps_preorder(guide, &mut next_chunk_id, &mut steps);
+    }
+    Some(steps)
+}
+
+#[derive(Clone, Copy)]
+struct RoughCutCandidate<'a> {
+    node: &'a SliceNode,
+    chunk_id: usize,
+}
+
+fn collect_rough_cut_steps(
+    guide: &SliceNode,
+    steps: &mut Vec<CutPlanStep>,
+) -> HashMap<(PieceId, u32), (Rect, usize)> {
+    let mut candidates = Vec::new();
+    let mut piece_chunks = HashMap::new();
+    let mut next_chunk_id = 2;
+    enqueue_rough_chunk(guide, 1, &mut candidates, &mut piece_chunks);
+
+    while !candidates.is_empty() {
+        candidates.sort_by(compare_rough_cut_candidates);
+        let candidate = candidates.pop().expect("rough cut candidate exists");
+
+        match candidate.node {
+            SliceNode::Cut { cut, first, second } => {
+                steps.push(CutPlanStep {
+                    cut: *cut,
+                    stage: CutPlanStage::Rough,
+                    chunk_id: candidate.chunk_id,
+                    part_label: None,
+                });
+                let first_chunk_id = next_chunk_id;
+                next_chunk_id += 1;
+                enqueue_rough_chunk(first, first_chunk_id, &mut candidates, &mut piece_chunks);
+                let second_chunk_id = next_chunk_id;
+                next_chunk_id += 1;
+                enqueue_rough_chunk(second, second_chunk_id, &mut candidates, &mut piece_chunks);
+            }
+            SliceNode::EdgeCut { cut, remaining } => {
+                steps.push(CutPlanStep {
+                    cut: *cut,
+                    stage: CutPlanStage::Rough,
+                    chunk_id: candidate.chunk_id,
+                    part_label: None,
+                });
+                let remaining_chunk_id = next_chunk_id;
+                next_chunk_id += 1;
+                enqueue_rough_chunk(
+                    remaining,
+                    remaining_chunk_id,
+                    &mut candidates,
+                    &mut piece_chunks,
+                );
+            }
+            SliceNode::Leaf { .. } => unreachable!("only cut nodes are queued"),
+        }
+    }
+
+    piece_chunks
+}
+
+fn enqueue_rough_chunk<'a>(
+    node: &'a SliceNode,
+    chunk_id: usize,
+    candidates: &mut Vec<RoughCutCandidate<'a>>,
+    piece_chunks: &mut HashMap<(PieceId, u32), (Rect, usize)>,
+) {
+    match node {
+        SliceNode::Cut { .. } | SliceNode::EdgeCut { .. } => {
+            candidates.push(RoughCutCandidate { node, chunk_id });
+        }
+        SliceNode::Leaf {
+            rect,
+            kind: LeafKind::CutPiece { cut_id, instance },
+        } => {
+            piece_chunks.insert((*cut_id, *instance), (*rect, chunk_id));
+        }
+        SliceNode::Leaf {
+            kind: LeafKind::Waste,
+            ..
+        } => {}
+    }
+}
+
+fn compare_rough_cut_candidates(
+    left: &RoughCutCandidate<'_>,
+    right: &RoughCutCandidate<'_>,
+) -> Ordering {
+    let left_cut = candidate_cut(left.node);
+    let right_cut = candidate_cut(right.node);
+    let left_rect = left_cut.work_rect();
+    let right_rect = right_cut.work_rect();
+    let left_area = u64::from(left_rect.width) * u64::from(left_rect.length);
+    let right_area = u64::from(right_rect.width) * u64::from(right_rect.length);
+    left_area
+        .cmp(&right_area)
+        .then_with(|| right_rect.y.cmp(&left_rect.y))
+        .then_with(|| right_rect.x.cmp(&left_rect.x))
+        .then_with(|| {
+            cut_orientation_priority(left_cut.orientation())
+                .cmp(&cut_orientation_priority(right_cut.orientation()))
+        })
+        .then_with(|| right.chunk_id.cmp(&left.chunk_id))
+}
+
+fn candidate_cut(node: &SliceNode) -> &Cut {
+    match node {
+        SliceNode::Cut { cut, .. } | SliceNode::EdgeCut { cut, .. } => cut,
+        SliceNode::Leaf { .. } => unreachable!("only cut nodes are queued"),
+    }
+}
+
+fn cut_orientation_priority(orientation: CutOrientation) -> u8 {
+    match orientation {
+        CutOrientation::Horizontal => 0,
+        CutOrientation::Vertical => 1,
+    }
+}
+
+fn append_finish_cut_steps(
+    mut panel: Rect,
+    part: Rect,
+    chunk_id: usize,
+    part_label: String,
+    kerf_width: u32,
+    steps: &mut Vec<CutPlanStep>,
+) {
+    while panel != part {
+        let (cut, next_panel) = finish_cut_for_panel(panel, part, kerf_width)
+            .expect("rough chunks can be trimmed to their placed part");
+        steps.push(CutPlanStep {
+            cut,
+            stage: CutPlanStage::Finish,
+            chunk_id,
+            part_label: Some(part_label.clone()),
+        });
+        panel = next_panel;
+    }
+}
+
+fn collect_cut_steps_preorder(
+    node: &SliceNode,
+    next_chunk_id: &mut usize,
+    steps: &mut Vec<CutPlanStep>,
+) {
+    let chunk_id = *next_chunk_id;
+    *next_chunk_id += 1;
+
+    match node {
+        SliceNode::Cut { cut, first, second } => {
+            steps.push(CutPlanStep {
+                cut: *cut,
+                stage: CutPlanStage::Cut,
+                chunk_id,
+                part_label: None,
+            });
+            collect_cut_steps_preorder(first, next_chunk_id, steps);
+            collect_cut_steps_preorder(second, next_chunk_id, steps);
+        }
+        SliceNode::EdgeCut { cut, remaining } => {
+            steps.push(CutPlanStep {
+                cut: *cut,
+                stage: CutPlanStage::Cut,
+                chunk_id,
+                part_label: None,
+            });
+            collect_cut_steps_preorder(remaining, next_chunk_id, steps);
+        }
+        SliceNode::Leaf { .. } => {}
+    }
+}
+
+fn finish_cut_for_panel(panel: Rect, part: Rect, kerf_width: u32) -> Option<(Cut, Rect)> {
+    if !rect_contains(panel, part) {
+        return None;
+    }
+
+    for orientation in [CutOrientation::Vertical, CutOrientation::Horizontal] {
+        let panel_start = rect_axis_origin(panel, orientation);
+        let panel_end = panel_start.checked_add(rect_axis_span(panel, orientation))?;
+        let part_start = rect_axis_origin(part, orientation);
+        let part_end = part_start.checked_add(rect_axis_span(part, orientation))?;
+
+        for (edge, margin) in [
+            (CutEdge::Start, part_start.checked_sub(panel_start)?),
+            (CutEdge::End, panel_end.checked_sub(part_end)?),
+        ] {
+            if margin == 0 {
+                continue;
+            }
+
+            let cut = if margin <= kerf_width {
+                Cut::edge_trim(panel, orientation, edge, margin, kerf_width)?
+            } else {
+                let offset = match edge {
+                    CutEdge::Start => margin - kerf_width,
+                    CutEdge::End => rect_axis_span(panel, orientation) - margin,
+                };
+                Cut::new(panel, orientation, offset, kerf_width)?
+            };
+            let next_panel = trim_panel_at_edge(panel, orientation, edge, margin)?;
+            return Some((cut, next_panel));
+        }
+    }
+
+    None
+}
+
+fn rect_contains(outer: Rect, inner: Rect) -> bool {
+    let Some(inner_right) = inner.x.checked_add(inner.width) else {
+        return false;
+    };
+    let Some(inner_bottom) = inner.y.checked_add(inner.length) else {
+        return false;
+    };
+    let Some(outer_right) = outer.x.checked_add(outer.width) else {
+        return false;
+    };
+    let Some(outer_bottom) = outer.y.checked_add(outer.length) else {
+        return false;
+    };
+
+    inner.x >= outer.x
+        && inner.y >= outer.y
+        && inner_right <= outer_right
+        && inner_bottom <= outer_bottom
+}
+
+fn rect_axis_origin(rect: Rect, orientation: CutOrientation) -> u32 {
+    match orientation {
+        CutOrientation::Horizontal => rect.y,
+        CutOrientation::Vertical => rect.x,
+    }
+}
+
+fn rect_axis_span(rect: Rect, orientation: CutOrientation) -> u32 {
+    match orientation {
+        CutOrientation::Horizontal => rect.length,
+        CutOrientation::Vertical => rect.width,
+    }
+}
+
+fn trim_panel_at_edge(
+    panel: Rect,
+    orientation: CutOrientation,
+    edge: CutEdge,
+    margin: u32,
+) -> Option<Rect> {
+    match (orientation, edge) {
+        (CutOrientation::Vertical, CutEdge::Start) => Some(Rect {
+            x: panel.x.checked_add(margin)?,
+            width: panel.width.checked_sub(margin)?,
+            ..panel
+        }),
+        (CutOrientation::Vertical, CutEdge::End) => Some(Rect {
+            width: panel.width.checked_sub(margin)?,
+            ..panel
+        }),
+        (CutOrientation::Horizontal, CutEdge::Start) => Some(Rect {
+            y: panel.y.checked_add(margin)?,
+            length: panel.length.checked_sub(margin)?,
+            ..panel
+        }),
+        (CutOrientation::Horizontal, CutEdge::End) => Some(Rect {
+            length: panel.length.checked_sub(margin)?,
+            ..panel
+        }),
+    }
+}
+
+fn cut_plan_page_content(
+    metadata: CutPlanPageMetadata,
+    sheet: &SolutionSheet,
+    steps: &[CutPlanStep],
+    unit: Unit,
+) -> String {
+    let mut content = String::new();
+    let title = format!(
+        "Cut plan - Sheet {} - Stock #{}",
+        metadata.sheet_index + 1,
+        sheet.stock_id.0
+    );
+    add_text(
+        &mut content,
+        18.0,
+        MARGIN,
+        PAGE_HEIGHT - MARGIN,
+        &title,
+        false,
+    );
+    add_text(
+        &mut content,
+        10.0,
+        MARGIN,
+        PAGE_HEIGHT - MARGIN - 22.0,
+        &format!(
+            "{} step(s) - {} - table page {} of {}",
+            metadata.total_steps,
+            if metadata.margin_enabled {
+                r"rough cuts split chunks as evenly as possible \(X first\), then finishes go top-left to bottom-right"
+            } else {
+                "cuts follow the guillotine guide order"
+            },
+            metadata.page_index + 1,
+            metadata.page_count
+        ),
+        false,
+    );
+    add_text(
+        &mut content,
+        9.0,
+        MARGIN,
+        PAGE_HEIGHT - MARGIN - 34.0,
+        "Positions are relative to the current chunk; every cut spans the full chunk.",
+        false,
+    );
+
+    let step_offset = metadata.page_index * CUT_LIST_ROWS_PER_PAGE;
+    let table_layout = cut_plan_table_layout(steps, unit, step_offset);
+    add_cut_list_table_header(&mut content, &table_layout);
+    if steps.is_empty() {
+        add_text(
+            &mut content,
+            9.0,
+            TABLE_X + 8.0,
+            TABLE_TOP_Y - TABLE_ROW_HEIGHT - 11.0,
+            "No cuts required.",
+            false,
+        );
+        return content;
+    }
+
+    for (index, step) in steps.iter().enumerate() {
+        let row_index = f64::from(u16::try_from(index).expect("cut plan row index fits in u16"));
+        let row_top_y = TABLE_TOP_Y - TABLE_ROW_HEIGHT * (row_index + 1.0);
+        let values = step.values(step_offset + index + 1, unit);
+        add_cut_plan_table_row(
+            &mut content,
+            row_top_y,
+            &values,
+            index % 2 == 1,
+            &table_layout,
+        );
+    }
+
+    content
 }
 
 fn cut_list_page_content(
@@ -868,6 +1361,41 @@ const CUT_LIST_COLUMN_DEFINITIONS: [CutListColumnDefinition; 8] = [
     },
 ];
 
+const CUT_PLAN_COLUMN_DEFINITIONS: [CutListColumnDefinition; 8] = [
+    CutListColumnDefinition {
+        label: "Step",
+        minimum_width: 36.0,
+    },
+    CutListColumnDefinition {
+        label: "Stage",
+        minimum_width: 50.0,
+    },
+    CutListColumnDefinition {
+        label: "Chunk",
+        minimum_width: 58.0,
+    },
+    CutListColumnDefinition {
+        label: "Axis",
+        minimum_width: 34.0,
+    },
+    CutListColumnDefinition {
+        label: "Position",
+        minimum_width: 74.0,
+    },
+    CutListColumnDefinition {
+        label: "Full span",
+        minimum_width: 74.0,
+    },
+    CutListColumnDefinition {
+        label: "Chunk size",
+        minimum_width: 86.0,
+    },
+    CutListColumnDefinition {
+        label: "Part",
+        minimum_width: 80.0,
+    },
+];
+
 #[derive(Debug, Clone, PartialEq)]
 struct CutListColumn {
     label: String,
@@ -943,6 +1471,128 @@ fn cut_list_table_layout(
         columns,
         width: x - TABLE_X,
     }
+}
+
+fn cut_plan_table_layout(
+    steps: &[CutPlanStep],
+    unit: Unit,
+    step_offset: usize,
+) -> CutListTableLayout {
+    let mut desired_widths = CUT_PLAN_COLUMN_DEFINITIONS
+        .iter()
+        .map(|column| {
+            column.minimum_width.max(
+                estimated_pdf_text_width(&cut_plan_column_label(column.label, unit), 8.0)
+                    + TABLE_CELL_HORIZONTAL_PADDING * 2.0,
+            )
+        })
+        .collect::<Vec<_>>();
+
+    for (index, step) in steps.iter().enumerate() {
+        for (width, value) in desired_widths
+            .iter_mut()
+            .zip(step.values(step_offset + index + 1, unit))
+        {
+            *width = width
+                .max(estimated_pdf_text_width(&value, 8.0) + TABLE_CELL_HORIZONTAL_PADDING * 2.0);
+        }
+    }
+
+    let minimum_total = CUT_PLAN_COLUMN_DEFINITIONS
+        .iter()
+        .map(|column| column.minimum_width)
+        .sum::<f64>();
+    let desired_growth = desired_widths
+        .iter()
+        .zip(CUT_PLAN_COLUMN_DEFINITIONS)
+        .map(|(width, column)| width - column.minimum_width)
+        .sum::<f64>();
+    let available_growth = TABLE_WIDTH - minimum_total;
+    let growth_scale = if desired_growth > available_growth {
+        available_growth / desired_growth
+    } else {
+        1.0
+    };
+
+    let mut x = TABLE_X;
+    let columns = CUT_PLAN_COLUMN_DEFINITIONS
+        .iter()
+        .zip(desired_widths)
+        .map(|(definition, desired_width)| {
+            let width = definition.minimum_width
+                + (desired_width - definition.minimum_width) * growth_scale;
+            let column = CutListColumn {
+                label: cut_plan_column_label(definition.label, unit),
+                x,
+                width,
+            };
+            x += width;
+            column
+        })
+        .collect();
+
+    CutListTableLayout {
+        columns,
+        width: x - TABLE_X,
+    }
+}
+
+fn cut_plan_column_label(label: &str, unit: Unit) -> String {
+    match label {
+        "Position" | "Full span" | "Chunk size" => {
+            format!("{label} ({})", unit_label(unit))
+        }
+        _ => label.to_string(),
+    }
+}
+
+fn add_cut_plan_table_row(
+    content: &mut String,
+    row_top_y: f64,
+    values: &[String; 8],
+    shaded: bool,
+    table_layout: &CutListTableLayout,
+) {
+    let fill = if shaded {
+        (0.96, 0.97, 0.98)
+    } else {
+        (1.0, 1.0, 1.0)
+    };
+    add_filled_rect(
+        content,
+        PdfRect {
+            x: TABLE_X,
+            y: row_top_y - TABLE_ROW_HEIGHT,
+            width: table_layout.width,
+            height: TABLE_ROW_HEIGHT,
+        },
+        fill,
+        Some((0.78, 0.82, 0.86)),
+        0.35,
+    );
+
+    for (column, value) in table_layout.columns.iter().zip(values) {
+        add_cut_list_cell_text(
+            content,
+            8.0,
+            PdfRect {
+                x: column.x,
+                y: row_top_y - TABLE_ROW_HEIGHT,
+                width: column.width,
+                height: TABLE_ROW_HEIGHT,
+            },
+            value,
+            false,
+            false,
+        );
+        add_vertical_line(content, column.x, row_top_y, row_top_y - TABLE_ROW_HEIGHT);
+    }
+    add_vertical_line(
+        content,
+        TABLE_X + table_layout.width,
+        row_top_y,
+        row_top_y - TABLE_ROW_HEIGHT,
+    );
 }
 
 fn estimated_pdf_text_width(text: &str, font_size: f64) -> f64 {
@@ -1313,6 +1963,202 @@ mod tests {
     }
 
     #[test]
+    fn pdf_cut_plan_orders_rough_then_chunk_local_finish_cuts() {
+        let solution = margin_rough_then_finish_solution();
+        let sheet = &solution.sheets[0];
+        let display_labels = sheet_cut_display_labels(sheet);
+        let labels = HashMap::from([(PieceId(7), "Side panel"), (PieceId(8), "Side panel")]);
+        let steps = cut_plan_steps(sheet, &solution, &display_labels, &labels)
+            .expect("guillotine sheet has a cut plan");
+
+        assert_eq!(steps.len(), 9);
+        assert_eq!(steps[0].stage, CutPlanStage::Rough);
+        assert_eq!(steps[0].cut.offset(), 49 * 64_000);
+        assert_eq!(steps[0].chunk_id, 1);
+        assert!(steps[1..5]
+            .iter()
+            .all(|step| step.stage == CutPlanStage::Finish && step.chunk_id == 2));
+        assert!(steps[5..]
+            .iter()
+            .all(|step| step.stage == CutPlanStage::Finish && step.chunk_id == 3));
+        assert_eq!(
+            steps[1..5]
+                .iter()
+                .map(|step| step.cut.offset())
+                .collect::<Vec<_>>(),
+            [8, 30, 8, 30].map(|value| value * 64_000).to_vec()
+        );
+        assert_eq!(
+            steps[5..]
+                .iter()
+                .map(|step| step.cut.offset())
+                .collect::<Vec<_>>(),
+            [8, 30, 8, 30].map(|value| value * 64_000).to_vec()
+        );
+        assert_eq!(steps[5].cut.work_rect().x, 51 * 64_000);
+        assert_eq!(steps[1].cut.orientation(), CutOrientation::Vertical);
+        assert_eq!(steps[2].cut.orientation(), CutOrientation::Vertical);
+        assert_eq!(steps[3].cut.orientation(), CutOrientation::Horizontal);
+        assert_eq!(steps[4].cut.orientation(), CutOrientation::Horizontal);
+        assert!(steps.iter().enumerate().all(|(index, step)| {
+            let work_rect = step.cut.work_rect();
+            let full_span = match step.cut.orientation() {
+                CutOrientation::Vertical => work_rect.length,
+                CutOrientation::Horizontal => work_rect.width,
+            };
+            step.values(index + 1, Unit::Millimeter)[5]
+                == format_length(full_span, Unit::Millimeter)
+        }));
+
+        let pdf = export_solution_pdf_bytes_with_labels(
+            &solution,
+            Unit::Millimeter,
+            &[
+                CutPiece {
+                    id: PieceId(7),
+                    label: "Side panel".to_string(),
+                    width: 30,
+                    length: 30,
+                    quantity: 1,
+                    pattern: PatternDirection::None,
+                    can_rotate: false,
+                },
+                CutPiece {
+                    id: PieceId(8),
+                    label: "Side panel".to_string(),
+                    width: 30,
+                    length: 30,
+                    quantity: 1,
+                    pattern: PatternDirection::None,
+                    can_rotate: false,
+                },
+            ],
+        );
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.contains("Cut plan - Sheet 1"));
+        assert!(text.contains("(Rough) Tj"));
+        assert!(text.contains("(Finish) Tj"));
+        assert!(text.contains("(Position \\(mm\\)) Tj"));
+        assert!(text.contains("(Full span \\(mm\\)) Tj"));
+        assert!(text.contains("(#1-1 Side panel) Tj"));
+        assert!(text
+            .contains(                        "rough cuts split chunks as evenly as possible (X first), then finishes go top-left to bottom-right"));
+        assert_eq!(
+            solution.sheets[0]
+                .cutting_guide
+                .as_ref()
+                .expect("rough guide")
+                .preorder_cuts()
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn pdf_cut_plan_finishes_only_after_largest_first_rough_pass() {
+        let solution = multi_chunk_rough_then_finish_solution();
+        let sheet = &solution.sheets[0];
+        let display_labels = sheet_cut_display_labels(sheet);
+        let labels = HashMap::from([
+            (PieceId(7), "Part 1"),
+            (PieceId(8), "Part 2"),
+            (PieceId(9), "Part 3"),
+            (PieceId(10), "Part 4"),
+        ]);
+        let steps = cut_plan_steps(sheet, &solution, &display_labels, &labels)
+            .expect("guillotine sheet has a cut plan");
+
+        assert_eq!(steps.len(), 19);
+        assert!(steps[..3]
+            .iter()
+            .all(|step| step.stage == CutPlanStage::Rough));
+        assert!(steps[3..]
+            .iter()
+            .all(|step| step.stage == CutPlanStage::Finish));
+        assert_eq!(steps[1].chunk_id, 3);
+        assert_eq!(steps[1].cut.work_rect().width, 72);
+        assert_eq!(steps[2].chunk_id, 2);
+        assert_eq!(steps[2].cut.work_rect().width, 46);
+        assert_eq!(steps[1].cut.offset(), 28);
+        assert_eq!(steps[1].cut.work_rect().x, 48);
+        for (finish_index, expected_label) in
+            ["#1-1 Part 1", "#1-2 Part 2", "#1-3 Part 3", "#1-4 Part 4"]
+                .into_iter()
+                .enumerate()
+        {
+            assert_eq!(
+                steps[3 + finish_index * 4].part_label.as_deref(),
+                Some(expected_label)
+            );
+        }
+    }
+
+    #[test]
+    fn single_part_margin_plan_finishes_without_a_rough_cut() {
+        let mut solution = margin_rough_then_finish_solution();
+        {
+            let sheet = &mut solution.sheets[0];
+            let piece = sheet.placed_pieces[0].clone();
+            sheet.placed_pieces = vec![piece.clone()];
+            sheet.cutting_guide = Some(SliceNode::leaf(
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: sheet.width,
+                    length: sheet.length,
+                },
+                LeafKind::CutPiece {
+                    cut_id: piece.cut_id,
+                    instance: piece.instance,
+                },
+            ));
+        }
+
+        let sheet = &solution.sheets[0];
+        let display_labels = sheet_cut_display_labels(sheet);
+        let steps = cut_plan_steps(sheet, &solution, &display_labels, &HashMap::new())
+            .expect("guillotine sheet has a cut plan");
+
+        assert_eq!(steps.len(), 4);
+        assert!(steps.iter().all(|step| step.stage == CutPlanStage::Finish));
+        assert!(steps.iter().all(|step| step.cut.kerf_width() == 2 * 64_000));
+    }
+
+    #[test]
+    fn pdf_cut_plan_paginates_operations() {
+        let stock_rect = Rect {
+            x: 0,
+            y: 0,
+            width: 100,
+            length: 100,
+        };
+        let cutting_guide = cut_chain(stock_rect, 27);
+        let solution = Solution {
+            layout: LayoutKind::Guillotine,
+            sheets: vec![SolutionSheet {
+                stock_id: PieceId(1),
+                width: 100,
+                length: 100,
+                placed_pieces: Vec::new(),
+                waste: Vec::new(),
+                cutting_guide: Some(cutting_guide),
+            }],
+            fitness: None,
+            kerf_width: 1,
+            part_margin: None,
+        };
+
+        let pdf = export_solution_pdf_bytes(&solution, Unit::Millimeter);
+        let text = String::from_utf8_lossy(&pdf);
+
+        assert_eq!(text.matches("/Type /Page /Parent").count(), 4);
+        assert!(text.contains(r"27 step\(s\) - cuts follow the guillotine guide order"));
+        assert!(text.contains("Positions are relative to the current chunk"));
+        assert!(text.contains(r"table page 1 of 2"));
+        assert!(text.contains(r"table page 2 of 2"));
+    }
+
+    #[test]
     fn graphic_uses_shared_top_left_cut_id_and_part_name_layout() {
         let solution = sample_solution();
         let sheet = &solution.sheets[0];
@@ -1637,8 +2483,196 @@ mod tests {
                 cutting_guide: None,
             }],
             fitness: Some(0.8),
+            kerf_width: 0,
             part_margin: None,
         }
+    }
+
+    fn margin_rough_then_finish_solution() -> Solution {
+        let millimeter = 64_000;
+        let stock_rect = Rect {
+            x: 0,
+            y: 0,
+            width: 100 * millimeter,
+            length: 60 * millimeter,
+        };
+        let first_panel = Rect {
+            width: 49 * millimeter,
+            ..stock_rect
+        };
+        let second_panel = Rect {
+            x: 51 * millimeter,
+            width: 49 * millimeter,
+            ..stock_rect
+        };
+        let rough_cut = Cut::new(
+            stock_rect,
+            CutOrientation::Vertical,
+            49 * millimeter,
+            2 * millimeter,
+        )
+        .expect("rough cut is valid");
+
+        Solution {
+            layout: LayoutKind::Guillotine,
+            sheets: vec![SolutionSheet {
+                stock_id: PieceId(1),
+                width: stock_rect.width,
+                length: stock_rect.length,
+                placed_pieces: vec![
+                    placed_piece(
+                        PieceId(7),
+                        0,
+                        10 * millimeter,
+                        10 * millimeter,
+                        30 * millimeter,
+                        30 * millimeter,
+                    ),
+                    placed_piece(
+                        PieceId(8),
+                        0,
+                        61 * millimeter,
+                        10 * millimeter,
+                        30 * millimeter,
+                        30 * millimeter,
+                    ),
+                ],
+                waste: Vec::new(),
+                cutting_guide: Some(SliceNode::cut(
+                    rough_cut,
+                    SliceNode::leaf(
+                        first_panel,
+                        LeafKind::CutPiece {
+                            cut_id: PieceId(7),
+                            instance: 0,
+                        },
+                    ),
+                    SliceNode::leaf(
+                        second_panel,
+                        LeafKind::CutPiece {
+                            cut_id: PieceId(8),
+                            instance: 0,
+                        },
+                    ),
+                )),
+            }],
+            fitness: None,
+            kerf_width: 2 * millimeter,
+            part_margin: Some(10 * millimeter),
+        }
+    }
+
+    fn multi_chunk_rough_then_finish_solution() -> Solution {
+        let stock_rect = Rect {
+            x: 0,
+            y: 0,
+            width: 120,
+            length: 40,
+        };
+        let left_panel = Rect {
+            width: 46,
+            ..stock_rect
+        };
+        let right_panel = Rect {
+            x: 48,
+            width: 72,
+            ..stock_rect
+        };
+        let root_cut =
+            Cut::new(stock_rect, CutOrientation::Vertical, 46, 2).expect("root cut is valid");
+        let left_cut =
+            Cut::new(left_panel, CutOrientation::Vertical, 21, 2).expect("left cut is valid");
+        let right_cut =
+            Cut::new(right_panel, CutOrientation::Vertical, 28, 2).expect("right cut is valid");
+        let pieces = [(7, 5), (8, 30), (9, 55), (10, 90)]
+            .into_iter()
+            .map(|(id, x)| placed_piece(PieceId(id), 0, x, 10, 10, 10))
+            .collect();
+
+        Solution {
+            layout: LayoutKind::Guillotine,
+            sheets: vec![SolutionSheet {
+                stock_id: PieceId(1),
+                width: stock_rect.width,
+                length: stock_rect.length,
+                placed_pieces: pieces,
+                waste: Vec::new(),
+                cutting_guide: Some(SliceNode::cut(
+                    root_cut,
+                    SliceNode::cut(
+                        left_cut,
+                        SliceNode::leaf(
+                            Rect {
+                                width: 21,
+                                ..left_panel
+                            },
+                            LeafKind::CutPiece {
+                                cut_id: PieceId(7),
+                                instance: 0,
+                            },
+                        ),
+                        SliceNode::leaf(
+                            Rect {
+                                x: 23,
+                                width: 23,
+                                ..left_panel
+                            },
+                            LeafKind::CutPiece {
+                                cut_id: PieceId(8),
+                                instance: 0,
+                            },
+                        ),
+                    ),
+                    SliceNode::cut(
+                        right_cut,
+                        SliceNode::leaf(
+                            Rect {
+                                width: 28,
+                                ..right_panel
+                            },
+                            LeafKind::CutPiece {
+                                cut_id: PieceId(9),
+                                instance: 0,
+                            },
+                        ),
+                        SliceNode::leaf(
+                            Rect {
+                                x: 78,
+                                width: 42,
+                                ..right_panel
+                            },
+                            LeafKind::CutPiece {
+                                cut_id: PieceId(10),
+                                instance: 0,
+                            },
+                        ),
+                    ),
+                )),
+            }],
+            fitness: None,
+            kerf_width: 2,
+            part_margin: Some(2),
+        }
+    }
+
+    fn cut_chain(panel: Rect, remaining_cuts: usize) -> SliceNode {
+        if remaining_cuts == 0 {
+            return SliceNode::leaf(panel, LeafKind::Waste);
+        }
+
+        let cut = Cut::new(panel, CutOrientation::Vertical, 1, 1)
+            .expect("each chain panel can fit another cut");
+        let first = Rect { width: 1, ..panel };
+        let second = Rect {
+            x: panel.x + 2,
+            width: panel.width - 2,
+            ..panel
+        };
+        SliceNode::cut(
+            cut,
+            SliceNode::leaf(first, LeafKind::Waste),
+            cut_chain(second, remaining_cuts - 1),
+        )
     }
 
     fn guillotine_solution_with_cutting_guide() -> Solution {
@@ -1694,6 +2728,7 @@ mod tests {
                 )),
             }],
             fitness: Some(0.8),
+            kerf_width: 2,
             part_margin: None,
         }
     }
@@ -1751,6 +2786,7 @@ mod tests {
                 )),
             }],
             fitness: Some(0.8),
+            kerf_width: 0,
             part_margin: None,
         }
     }
@@ -1770,6 +2806,7 @@ mod tests {
                 cutting_guide: None,
             }],
             fitness: Some(0.8),
+            kerf_width: 0,
             part_margin: None,
         }
     }

@@ -9,6 +9,7 @@ pub struct Solution {
     pub layout: LayoutKind,
     pub sheets: Vec<SolutionSheet>,
     pub fitness: Option<f64>,
+    pub kerf_width: u32,
     /// Applied margin on each side of a saw cut in geometry ticks, if enabled.
     pub part_margin: Option<u32>,
 }

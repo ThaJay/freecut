@@ -4719,6 +4719,7 @@ broken,0,20,1\n";
                 cutting_guide: None,
             }],
             fitness: None,
+            kerf_width: 0,
             part_margin: None,
         });
 
@@ -4749,6 +4750,7 @@ broken,0,20,1\n";
                 cutting_guide: None,
             }],
             fitness: None,
+            kerf_width: 0,
             part_margin: None,
         });
         state.selection.sheet_index = Some(0);
