@@ -166,6 +166,7 @@ mod tests {
                 layout: LayoutKind::Guillotine,
                 rotation_mode: RotationMode::All,
                 open_pdf_after_export: true,
+                maximize_part_margin: true,
             },
         };
         let document = ProjectDocument::new(project, OptimizerEffort::Thorough);
@@ -208,6 +209,7 @@ mod tests {
         assert_eq!(document.version, PROJECT_FILE_VERSION);
         assert_eq!(document.project.settings.rotation_mode, RotationMode::All);
         assert!(!document.project.settings.open_pdf_after_export);
+        assert!(!document.project.settings.maximize_part_margin);
         assert!(!document.project.cut_pieces[0].can_rotate);
         assert_eq!(
             document.project.cut_pieces[0].pattern,
@@ -362,6 +364,7 @@ mod tests {
                     layout: LayoutKind::Guillotine,
                     rotation_mode: RotationMode::PerPart,
                     open_pdf_after_export: false,
+                    maximize_part_margin: false,
                 },
             },
             OptimizerEffort::Balanced,

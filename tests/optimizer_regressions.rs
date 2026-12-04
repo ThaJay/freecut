@@ -64,6 +64,7 @@ fn balanced_optimizer_places_gui_case_after_adding_one_more_small_cut() {
             layout: LayoutKind::Guillotine,
             rotation_mode: RotationMode::PerPart,
             open_pdf_after_export: false,
+            maximize_part_margin: false,
         },
     };
 
@@ -121,6 +122,7 @@ fn thorough_guillotine_places_q71_side_strip_case() {
             layout: LayoutKind::Guillotine,
             rotation_mode: RotationMode::PerPart,
             open_pdf_after_export: false,
+            maximize_part_margin: false,
         },
     };
 
@@ -273,6 +275,7 @@ fn nested_uses_pattern_wildcard_like_guillotine() {
             layout: LayoutKind::Nested,
             rotation_mode: RotationMode::PerPart,
             open_pdf_after_export: false,
+            maximize_part_margin: false,
         },
     };
 
@@ -401,6 +404,7 @@ fn nested_project(stock_width: u32, stock_length: u32, cut_pieces: Vec<CutPiece>
             layout: LayoutKind::Nested,
             rotation_mode: RotationMode::PerPart,
             open_pdf_after_export: false,
+            maximize_part_margin: false,
         },
     }
 }
@@ -427,6 +431,7 @@ fn rotation_disabled_regression_project(layout: LayoutKind, disabled_cut_id: u64
             layout,
             rotation_mode: RotationMode::PerPart,
             open_pdf_after_export: false,
+            maximize_part_margin: false,
         },
     }
 }
@@ -458,6 +463,7 @@ fn fractional_kerf_project(layout: LayoutKind, kerf: &str) -> Project {
             layout,
             rotation_mode: RotationMode::PerPart,
             open_pdf_after_export: false,
+            maximize_part_margin: false,
         },
     }
 }

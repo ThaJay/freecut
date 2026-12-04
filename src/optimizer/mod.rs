@@ -5,6 +5,7 @@
 
 use crate::{
     domain::{effective_cut_pattern, LayoutKind, PatternDirection, PieceId, Project},
+    measurement::TICKS_PER_MILLIMETER,
     render::{
         rects_intersect, subtract_rect, Cut as GuideCut, CutEdge as GuideCutEdge, CutOrientation,
         LeafKind as GuideLeafKind, PlacedPiece, Rect, SliceNode as GuideSliceNode, Solution,
@@ -37,28 +38,129 @@ impl BaselineOptimizer {
         project: &Project,
         config: OptimizerConfig,
     ) -> Result<Solution, OptimizeError> {
-        let instance = expand_project(project)?;
+        if project.settings.maximize_part_margin
+            && project.settings.layout == LayoutKind::Guillotine
+        {
+            return self.optimize_with_margin_search(project, config);
+        }
+
+        self.optimize_at_margin(project, config, None)
+    }
+
+    fn optimize_at_margin(
+        &self,
+        project: &Project,
+        config: OptimizerConfig,
+        part_margin: Option<u32>,
+    ) -> Result<Solution, OptimizeError> {
+        match project.settings.layout {
+            LayoutKind::Guillotine => self.optimize_guillotine_at_margin(
+                project,
+                part_margin,
+                &guillotine_pipeline_config(config),
+            ),
+            LayoutKind::Nested => optimize_population_pipeline::<NestedMaxRectsBackend>(
+                &expand_project_with_margin(project, None)?,
+                &PopulationPipelineConfig::from_optimizer_config(config),
+                LayoutKind::Nested,
+            )
+            .map(|mut solution| {
+                solution.part_margin = None;
+                solution
+            }),
+        }
+    }
+
+    fn optimize_guillotine_at_margin(
+        &self,
+        project: &Project,
+        part_margin: Option<u32>,
+        config: &PopulationPipelineConfig,
+    ) -> Result<Solution, OptimizeError> {
+        let instance = expand_project_with_margin(project, part_margin)?;
         if instance.cuts.is_empty() {
             return Ok(Solution {
-                layout: project.settings.layout,
+                layout: LayoutKind::Guillotine,
                 sheets: Vec::new(),
                 fitness: Some(1.0),
+                part_margin,
             });
         }
 
-        match project.settings.layout {
-            LayoutKind::Guillotine => optimize_population_pipeline::<BaselineGuillotineBackend>(
-                &instance,
-                &guillotine_pipeline_config(config),
-                LayoutKind::Guillotine,
-            ),
-            LayoutKind::Nested => optimize_population_pipeline::<NestedMaxRectsBackend>(
-                &instance,
-                &PopulationPipelineConfig::from_optimizer_config(config),
-                LayoutKind::Nested,
-            ),
+        let mut solution = optimize_population_pipeline::<BaselineGuillotineBackend>(
+            &instance,
+            config,
+            LayoutKind::Guillotine,
+        )?;
+        solution.part_margin = part_margin;
+        Ok(solution)
+    }
+
+    fn optimize_with_margin_search(
+        &self,
+        project: &Project,
+        config: OptimizerConfig,
+    ) -> Result<Solution, OptimizeError> {
+        let baseline = self.optimize_at_margin(project, config, Some(0))?;
+        if baseline.sheets.is_empty() {
+            return Ok(baseline);
+        }
+
+        let max_steps = maximum_margin_steps(project);
+        if max_steps == 0 {
+            return Ok(baseline);
+        }
+
+        let baseline_sheet_count = baseline.sheets.len();
+        let mut best_probe = baseline.clone();
+        let mut feasible_steps = 0;
+        let mut infeasible_steps = max_steps.saturating_add(1);
+        let mut probe_config = guillotine_pipeline_config(config);
+        probe_config.crossover.enabled = false;
+        probe_config.repair.enabled = false;
+        probe_config.compaction.enabled = false;
+        probe_config.population.epochs = 0;
+
+        while infeasible_steps - feasible_steps > 1 {
+            let steps = feasible_steps + (infeasible_steps - feasible_steps) / 2;
+            let margin = steps * TICKS_PER_MILLIMETER;
+            match self.optimize_guillotine_at_margin(project, Some(margin), &probe_config) {
+                Ok(solution) if solution.sheets.len() <= baseline_sheet_count => {
+                    feasible_steps = steps;
+                    best_probe = solution;
+                }
+                Ok(_) | Err(OptimizeError::NoSolution) => infeasible_steps = steps,
+                Err(error) => return Err(error),
+            }
+        }
+
+        if feasible_steps == 0 {
+            return Ok(baseline);
+        }
+
+        let selected_margin = feasible_steps * TICKS_PER_MILLIMETER;
+        match self.optimize_at_margin(project, config, Some(selected_margin)) {
+            Ok(solution) if solution.sheets.len() <= baseline_sheet_count => Ok(solution),
+            Ok(_) | Err(OptimizeError::NoSolution) => {
+                best_probe.part_margin = Some(selected_margin);
+                Ok(best_probe)
+            }
+            Err(error) => Err(error),
         }
     }
+}
+
+fn maximum_margin_steps(project: &Project) -> u32 {
+    let largest_stock_dimension = project
+        .stock_pieces
+        .iter()
+        .filter(|stock| stock.quantity != Some(0))
+        .flat_map(|stock| [stock.width, stock.length])
+        .max()
+        .unwrap_or(0);
+    let maximum_margin = largest_stock_dimension.saturating_sub(project.settings.kerf_width) / 2;
+
+    maximum_margin / TICKS_PER_MILLIMETER
 }
 
 fn guillotine_pipeline_config(config: OptimizerConfig) -> PopulationPipelineConfig {
@@ -1055,6 +1157,7 @@ where
             layout,
             sheets: self.bins.into_iter().map(B::into_solution_sheet).collect(),
             fitness,
+            part_margin: None,
         }
     }
 }
@@ -1248,14 +1351,18 @@ impl GuillotineSheet {
             return false;
         };
 
+        let Some(clearance_width) = self.kerf_width.checked_add(cut.additional_clearance) else {
+            return false;
+        };
         let split_direction = split_direction(free_rect, fit.rect, heuristic.split);
-        let subtree =
-            guillotine_insert_subtree(free_rect, fit.rect, cut, split_direction, self.kerf_width);
+        let subtree = (cut.additional_clearance == 0).then(|| {
+            guillotine_insert_subtree(free_rect, fit.rect, cut, split_direction, self.kerf_width)
+        });
 
         self.free_rects.swap_remove(free_index);
-        self.split_free_rect_in_direction(free_rect, fit.rect, split_direction);
+        self.split_free_rect_in_direction(free_rect, fit.rect, split_direction, clearance_width);
         if let Some(tree) = &mut self.slicing_tree {
-            if let Some(subtree) = subtree {
+            if let Some(Some(subtree)) = subtree {
                 if !tree.replace_free_leaf(free_rect, subtree) {
                     self.slicing_tree = None;
                 }
@@ -1263,7 +1370,9 @@ impl GuillotineSheet {
                 self.slicing_tree = None;
             }
         }
-        self.merge_free_rects();
+        if cut.additional_clearance == 0 {
+            self.merge_free_rects();
+        }
         self.placed_pieces.push(PlacedPiece {
             cut_id: cut.cut_id,
             instance: cut.instance,
@@ -1280,6 +1389,7 @@ impl GuillotineSheet {
             free_rect,
             placed,
             split_direction(free_rect, placed, split),
+            self.kerf_width,
         );
     }
 
@@ -1288,52 +1398,57 @@ impl GuillotineSheet {
         free_rect: Rect,
         placed: Rect,
         direction: GuillotineSplitDirection,
+        clearance_width: u32,
     ) {
         match direction {
-            GuillotineSplitDirection::Horizontal => self.split_horizontal(free_rect, placed),
-            GuillotineSplitDirection::Vertical => self.split_vertical(free_rect, placed),
+            GuillotineSplitDirection::Horizontal => {
+                self.split_horizontal(free_rect, placed, clearance_width);
+            }
+            GuillotineSplitDirection::Vertical => {
+                self.split_vertical(free_rect, placed, clearance_width);
+            }
         }
     }
 
-    fn split_horizontal(&mut self, free_rect: Rect, placed: Rect) {
+    fn split_horizontal(&mut self, free_rect: Rect, placed: Rect, clearance_width: u32) {
         let remaining_length = free_rect.length - placed.length;
-        if remaining_length > self.kerf_width {
+        if remaining_length > clearance_width {
             self.free_rects.push(Rect {
                 x: free_rect.x,
-                y: free_rect.y + placed.length + self.kerf_width,
+                y: free_rect.y + placed.length + clearance_width,
                 width: free_rect.width,
-                length: remaining_length - self.kerf_width,
+                length: remaining_length - clearance_width,
             });
         }
 
         let remaining_width = free_rect.width - placed.width;
-        if remaining_width > self.kerf_width {
+        if remaining_width > clearance_width {
             self.free_rects.push(Rect {
-                x: free_rect.x + placed.width + self.kerf_width,
+                x: free_rect.x + placed.width + clearance_width,
                 y: free_rect.y,
-                width: remaining_width - self.kerf_width,
+                width: remaining_width - clearance_width,
                 length: placed.length,
             });
         }
     }
 
-    fn split_vertical(&mut self, free_rect: Rect, placed: Rect) {
+    fn split_vertical(&mut self, free_rect: Rect, placed: Rect, clearance_width: u32) {
         let remaining_length = free_rect.length - placed.length;
-        if remaining_length > self.kerf_width {
+        if remaining_length > clearance_width {
             self.free_rects.push(Rect {
                 x: free_rect.x,
-                y: free_rect.y + placed.length + self.kerf_width,
+                y: free_rect.y + placed.length + clearance_width,
                 width: placed.width,
-                length: remaining_length - self.kerf_width,
+                length: remaining_length - clearance_width,
             });
         }
 
         let remaining_width = free_rect.width - placed.width;
-        if remaining_width > self.kerf_width {
+        if remaining_width > clearance_width {
             self.free_rects.push(Rect {
-                x: free_rect.x + placed.width + self.kerf_width,
+                x: free_rect.x + placed.width + clearance_width,
                 y: free_rect.y,
-                width: remaining_width - self.kerf_width,
+                width: remaining_width - clearance_width,
                 length: free_rect.length,
             });
         }
@@ -2705,11 +2820,35 @@ struct CutInstance {
     length: u32,
     pattern: PatternDirection,
     can_rotate: bool,
+    /// Extra gap beyond the kerf, representing margin on both sides of a cut.
+    additional_clearance: u32,
 }
 
+#[cfg(test)]
 fn expand_project(project: &Project) -> Result<ProblemInstance, OptimizeError> {
+    expand_project_with_margin(project, None)
+}
+
+fn expand_project_with_margin(
+    project: &Project,
+    part_margin: Option<u32>,
+) -> Result<ProblemInstance, OptimizeError> {
     let mut stock = Vec::new();
     let mut cuts = Vec::new();
+    let additional_clearance = part_margin.unwrap_or(0).checked_mul(2).ok_or_else(|| {
+        OptimizeError::InvalidProject(
+            "kerf and part margin exceed the supported dimension range".to_string(),
+        )
+    })?;
+    project
+        .settings
+        .kerf_width
+        .checked_add(additional_clearance)
+        .ok_or_else(|| {
+            OptimizeError::InvalidProject(
+                "kerf and part margin exceed the supported dimension range".to_string(),
+            )
+        })?;
 
     for stock_piece in &project.stock_pieces {
         if stock_piece.width == 0 || stock_piece.length == 0 {
@@ -2767,6 +2906,7 @@ fn expand_project(project: &Project) -> Result<ProblemInstance, OptimizeError> {
                     .settings
                     .rotation_mode
                     .allows_rotation(cut_piece.can_rotate),
+                additional_clearance,
             });
         }
     }
@@ -2855,6 +2995,7 @@ mod tests {
                 layout: LayoutKind::Guillotine,
                 rotation_mode: RotationMode::PerPart,
                 open_pdf_after_export: false,
+                maximize_part_margin: false,
             },
         }
     }
@@ -2945,6 +3086,7 @@ mod tests {
             length,
             pattern: PatternDirection::None,
             can_rotate: false,
+            additional_clearance: 0,
         }
     }
 
@@ -2956,6 +3098,7 @@ mod tests {
             length,
             pattern: PatternDirection::None,
             can_rotate: false,
+            additional_clearance: 0,
         }
     }
 
@@ -3406,6 +3549,50 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn margin_search_uses_kerf_plus_two_margins_only_between_parts() {
+        let millimeter = TICKS_PER_MILLIMETER;
+        let mut project = project(
+            vec![stock_with_size(1, 100 * millimeter, 20 * millimeter, 1)],
+            vec![cut_with_size(10, 40 * millimeter, 20 * millimeter, 2)],
+        );
+        project.settings.kerf_width = 2 * millimeter;
+        project.settings.maximize_part_margin = true;
+
+        let solution = BaselineOptimizer
+            .optimize_with_config(&project, OptimizerConfig::new(OptimizerEffort::Fast))
+            .expect("margin search should find a feasible solution");
+
+        assert_eq!(solution.sheets.len(), 1);
+        assert_eq!(solution.part_margin, Some(9 * millimeter));
+        let mut pieces = solution.sheets[0].placed_pieces.clone();
+        pieces.sort_by_key(|piece| piece.rect.x);
+        assert_eq!(pieces[0].rect.x, 0);
+        assert_eq!(pieces[0].rect.y, 0);
+        assert_eq!(pieces[1].rect.x, 60 * millimeter);
+        assert_eq!(pieces[1].rect.x + pieces[1].rect.width, 100 * millimeter);
+        assert!(solution.sheets[0].cutting_guide.is_some());
+    }
+
+    #[test]
+    fn margin_setting_does_not_change_nested_layout() {
+        let millimeter = TICKS_PER_MILLIMETER;
+        let mut project = nested_project(
+            vec![stock_with_size(1, 100 * millimeter, 20 * millimeter, 1)],
+            vec![cut_with_size(10, 40 * millimeter, 20 * millimeter, 2)],
+        );
+        project.settings.kerf_width = 2 * millimeter;
+        project.settings.maximize_part_margin = true;
+
+        let solution = BaselineOptimizer
+            .optimize_with_config(&project, OptimizerConfig::new(OptimizerEffort::Fast))
+            .expect("nested layout should ignore margin maximization");
+
+        assert_eq!(solution.layout, LayoutKind::Nested);
+        assert_eq!(solution.sheets.len(), 1);
+        assert_eq!(solution.part_margin, None);
     }
 
     #[test]

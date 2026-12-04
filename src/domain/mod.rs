@@ -91,6 +91,9 @@ pub struct CutSettings {
     pub rotation_mode: RotationMode,
     #[serde(default)]
     pub open_pdf_after_export: bool,
+    /// Search for a shared extra margin on both sides of Guillotine saw cuts.
+    #[serde(default)]
+    pub maximize_part_margin: bool,
 }
 
 fn deserialize_rotation_mode<'de, D>(deserializer: D) -> Result<RotationMode, D::Error>

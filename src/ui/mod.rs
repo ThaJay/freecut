@@ -177,6 +177,31 @@ impl UiTexts {
         }
     }
 
+    fn maximize_part_margin_label(self) -> &'static str {
+        match self.language {
+            UiLanguage::English => "Maximize saw-cut margin",
+            UiLanguage::German => "Schnittzugabe maximieren",
+        }
+    }
+
+    fn part_margin_help(self) -> &'static str {
+        match self.language {
+            UiLanguage::English => {
+                "Guillotine only: searches in 1 mm steps for the best shared margin found at the selected effort; applies on both sides of saw cuts only, not stock edges."
+            }
+            UiLanguage::German => {
+                "Nur Guillotine: sucht in 1-mm-Schritten die beste gemeinsame Zugabe beim gewählten Effort; nur an beiden Seiten von Sägeschnitten, nicht an Plattenkanten."
+            }
+        }
+    }
+
+    fn part_margin_result_label(self) -> &'static str {
+        match self.language {
+            UiLanguage::English => "Saw-cut margin (each side)",
+            UiLanguage::German => "Schnittzugabe (je Schnittseite)",
+        }
+    }
+
     fn layout_setting_label(self) -> &'static str {
         match self.language {
             UiLanguage::English => "Layout",
@@ -1106,6 +1131,15 @@ impl FreecutApp {
                     .changed();
                 ui.end_row();
 
+                ui.label(texts.maximize_part_margin_label());
+                let guillotine_layout =
+                    self.state.project.settings.layout == LayoutKind::Guillotine;
+                let response = ui.add_enabled_ui(guillotine_layout, |ui| {
+                    ui.checkbox(&mut self.state.project.settings.maximize_part_margin, "")
+                });
+                changed |= response.inner.changed();
+                ui.end_row();
+
                 ui.label(texts.layout_setting_label());
                 changed |= layout_combo(
                     ui,
@@ -1155,6 +1189,7 @@ impl FreecutApp {
             });
 
         ui.small(texts.layout_help());
+        ui.small(texts.part_margin_help());
 
         if changed {
             mark_dirty(&mut self.state);
@@ -1493,6 +1528,14 @@ impl FreecutApp {
                         texts.sheets_count_label(),
                         solution.sheets.len()
                     ));
+                    if let Some(part_margin) = solution.part_margin {
+                        ui.label(format!(
+                            "{}: {} {}",
+                            texts.part_margin_result_label(),
+                            format_length(part_margin, self.state.project.settings.unit),
+                            texts.unit_label(self.state.project.settings.unit)
+                        ));
+                    }
                     ui.separator();
                     ui.label(format!(
                         "{}: {}",
@@ -2927,6 +2970,7 @@ fn empty_project() -> Project {
             layout: LayoutKind::Guillotine,
             rotation_mode: RotationMode::PerPart,
             open_pdf_after_export: false,
+            maximize_part_margin: false,
         },
     }
 }
@@ -3493,6 +3537,19 @@ mod tests {
         assert_eq!(german.unit_setting_label(), "Einheit");
         assert_eq!(english.kerf_width_label(), "Kerf width");
         assert_eq!(german.kerf_width_label(), "Schnittfuge / Kerf");
+        assert_eq!(
+            english.maximize_part_margin_label(),
+            "Maximize saw-cut margin"
+        );
+        assert_eq!(
+            german.maximize_part_margin_label(),
+            "Schnittzugabe maximieren"
+        );
+        assert_ne!(english.part_margin_help(), german.part_margin_help());
+        assert_eq!(
+            english.part_margin_result_label(),
+            "Saw-cut margin (each side)"
+        );
         assert_eq!(
             english.rotation_mode_label(RotationMode::PerPart),
             "Per part"
@@ -4662,6 +4719,7 @@ broken,0,20,1\n";
                 cutting_guide: None,
             }],
             fitness: None,
+            part_margin: None,
         });
 
         select_placed_piece(&mut state, 0, 1);
@@ -4691,6 +4749,7 @@ broken,0,20,1\n";
                 cutting_guide: None,
             }],
             fitness: None,
+            part_margin: None,
         });
         state.selection.sheet_index = Some(0);
         state.selection.placed_piece_index = Some(0);

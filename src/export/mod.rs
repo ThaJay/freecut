@@ -100,15 +100,7 @@ fn export_solution_pdf_bytes_with_labels(
             .enumerate()
             .flat_map(|(index, sheet)| {
                 let display_labels = sheet_cut_display_labels(sheet);
-                sheet_page_contents(
-                    index,
-                    sheet,
-                    solution.layout,
-                    solution.fitness,
-                    unit,
-                    &cut_labels,
-                    &display_labels,
-                )
+                sheet_page_contents(index, sheet, solution, unit, &cut_labels, &display_labels)
             })
             .collect()
     };
@@ -280,8 +272,7 @@ fn cut_list_rows_by_page<'a>(
 fn sheet_page_contents(
     index: usize,
     sheet: &SolutionSheet,
-    layout: LayoutKind,
-    fitness: Option<f64>,
+    solution: &Solution,
     unit: Unit,
     cut_labels: &HashMap<PieceId, &str>,
     display_labels: &[String],
@@ -289,8 +280,7 @@ fn sheet_page_contents(
     let mut pages = vec![sheet_layout_page_content(
         index,
         sheet,
-        layout,
-        fitness,
+        solution,
         unit,
         cut_labels,
         display_labels,
@@ -315,8 +305,7 @@ fn sheet_page_contents(
 fn sheet_layout_page_content(
     index: usize,
     sheet: &SolutionSheet,
-    layout: LayoutKind,
-    fitness: Option<f64>,
+    solution: &Solution,
     unit: Unit,
     cut_labels: &HashMap<PieceId, &str>,
     display_labels: &[String],
@@ -336,7 +325,7 @@ fn sheet_layout_page_content(
         false,
     );
 
-    let subtitle = match fitness {
+    let mut subtitle = match solution.fitness {
         Some(fitness) => format!(
             "Size {} x {} {} - {} cut(s) - fitness {:.3}",
             format_length(sheet.width, unit),
@@ -353,6 +342,15 @@ fn sheet_layout_page_content(
             sheet.placed_pieces.len()
         ),
     };
+    if let Some(part_margin) = solution.part_margin {
+        write!(
+            subtitle,
+            " - shared saw-cut margin {} {} per side",
+            format_length(part_margin, unit),
+            unit_label(unit)
+        )
+        .expect("writing to a String cannot fail");
+    }
     add_text(
         &mut content,
         10.0,
@@ -366,7 +364,7 @@ fn sheet_layout_page_content(
         add_filled_rect(
             &mut content,
             transform.sheet_pdf_rect(),
-            sheet_base_fill(sheet, layout),
+            sheet_base_fill(sheet, solution.layout),
             Some((0.0, 0.0, 0.0)),
             1.0,
         );
@@ -394,7 +392,7 @@ fn sheet_layout_page_content(
             );
         }
 
-        add_kerf_geometries(&mut content, &transform, sheet, layout);
+        add_kerf_geometries(&mut content, &transform, sheet, solution.layout);
     } else {
         add_text(
             &mut content,
@@ -1206,6 +1204,28 @@ mod tests {
     }
 
     #[test]
+    fn pdf_export_reports_shared_margin_on_each_sheet() {
+        let mut solution = sample_solution();
+        solution.sheets.push(solution.sheets[0].clone());
+        solution.part_margin = Some(
+            crate::measurement::parse_length("9", Unit::Millimeter).expect("margin fixture parses"),
+        );
+
+        let pdf = export_solution_pdf_bytes(&solution, Unit::Millimeter);
+        let text = String::from_utf8_lossy(&pdf);
+        let sheet_pages = text
+            .split("\nstream\n")
+            .filter_map(|page| page.split_once("\nendstream\n").map(|(content, _)| content))
+            .filter(|content| content.contains("Freecut solution - Sheet"))
+            .collect::<Vec<_>>();
+
+        assert_eq!(sheet_pages.len(), solution.sheets.len());
+        assert!(sheet_pages
+            .iter()
+            .all(|page| page.contains("shared saw-cut margin 9 mm per side")));
+    }
+
+    #[test]
     fn pdf_export_includes_part_labels_in_the_graphic_and_cut_list() {
         let solution = sample_solution();
         let cut_pieces = [CutPiece {
@@ -1617,6 +1637,7 @@ mod tests {
                 cutting_guide: None,
             }],
             fitness: Some(0.8),
+            part_margin: None,
         }
     }
 
@@ -1673,6 +1694,7 @@ mod tests {
                 )),
             }],
             fitness: Some(0.8),
+            part_margin: None,
         }
     }
 
@@ -1729,6 +1751,7 @@ mod tests {
                 )),
             }],
             fitness: Some(0.8),
+            part_margin: None,
         }
     }
 
@@ -1747,6 +1770,7 @@ mod tests {
                 cutting_guide: None,
             }],
             fitness: Some(0.8),
+            part_margin: None,
         }
     }
 
