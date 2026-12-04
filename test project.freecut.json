@@ -492,10 +492,11 @@
     ],
     "settings": {
       "unit": "Millimeter",
-      "kerf_width": 2880000,
+      "kerf_width": 256000,
       "layout": "Guillotine",
       "rotation_mode": "All",
-      "open_pdf_after_export": true
+      "open_pdf_after_export": true,
+      "maximize_part_margin": true
     }
   },
   "optimizer_effort": "Thorough"
